@@ -246,6 +246,7 @@ async function play(i, why) {
   }
   renderNow();
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.singers, album: 'Random Covers' });
+  lockScreenControls();
   fetchTrack(i + 1, 'getting the next song ready').catch(() => {});
 }
 function renderNow() {
@@ -256,12 +257,20 @@ audio.addEventListener('ended', () => { log('Song ended; moving on by itself'); 
 audio.addEventListener('stalled', () => log('Audio stalled'));
 $('next').onclick = () => play(index + 1, 'tapped Next');
 $('prev').onclick = () => play(index - 1, 'tapped Previous');
-if ('mediaSession' in navigator) {
-  navigator.mediaSession.setActionHandler('nexttrack', () => play(index + 1, 'lock-screen Next'));
-  navigator.mediaSession.setActionHandler('previoustrack', () => play(index - 1, 'lock-screen Previous'));
-  navigator.mediaSession.setActionHandler('play', () => audio.play().then(() => log('Resumed (lock screen)')).catch((e) => log(`Resume failed: ${e.message}`, 'bad')));
-  navigator.mediaSession.setActionHandler('pause', () => { audio.pause(); log('Paused (lock screen)'); });
+// iOS shows ±10 s buttons instead of Previous/Next unless the seek actions are explicitly cleared.
+// The handlers are set again each time a song starts, in case iOS only reads them once audio plays.
+function lockScreenControls() {
+  if (!('mediaSession' in navigator)) return;
+  const set = (action, handler) => { try { navigator.mediaSession.setActionHandler(action, handler); } catch (e) { log(`Lock screen has no “${action}”: ${e.message}`); } };
+  set('seekbackward', null);
+  set('seekforward', null);
+  set('nexttrack', () => play(index + 1, 'lock-screen Next'));
+  set('previoustrack', () => play(index - 1, 'lock-screen Previous'));
+  set('seekto', (d) => { if (d.seekTime !== undefined) audio.currentTime = d.seekTime; });
+  set('play', () => audio.play().then(() => log('Resumed (lock screen)')).catch((e) => log(`Resume failed: ${e.message}`, 'bad')));
+  set('pause', () => { audio.pause(); log('Paused (lock screen)'); });
 }
+lockScreenControls();
 setInterval(renderNow, 5000);
 document.addEventListener('visibilitychange', () => log(`Screen ${document.visibilityState === 'visible' ? 'came back' : 'went away'}`));
 
