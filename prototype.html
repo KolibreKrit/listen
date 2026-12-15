@@ -173,9 +173,12 @@ function renderAuth() {
 setInterval(renderAuth, 30000);
 
 function initGoogle() {
-  const clientId = store.get('client', '');
-  $('client').value = clientId;
-  $('clientNote').textContent = clientId ? 'Client ID saved on this device.' : 'Paste the client ID from Google Cloud once; it stays on this device.';
+  const own = store.get('client', ''), built = window.LISTEN_CONFIG?.clientId || '';
+  const clientId = own || built;
+  $('client').value = own;
+  $('clientNote').textContent = own ? 'Using the client ID saved on this device.'
+    : built ? 'Using the client ID built into this site. Paste another only to override it.'
+    : 'No client ID yet: paste one here, or put it in config.js.';
   if (!clientId || !window.google?.accounts?.oauth2) return;
   tokenClient = google.accounts.oauth2.initTokenClient({
     client_id: clientId, scope: SCOPES,
@@ -194,7 +197,7 @@ let pendingWhy = 'tap';
 function signIn(why) { if (!tokenClient) { log('Save a client ID first', 'bad'); return; } pendingWhy = why; tokenClient.requestAccessToken({ prompt: '' }); }
 $('signin').onclick = () => signIn('tap');
 $('forget').onclick = () => { store.set('token', null); Drive.restore(null); log('Forgot the saved token'); renderAuth(); };
-$('saveClient').onclick = () => { store.set('client', $('client').value.trim()); initGoogle(); log('Saved client ID'); };
+$('saveClient').onclick = () => { store.set('client', $('client').value.trim()); initGoogle(); log($('client').value.trim() ? 'Saved client ID on this device' : 'Cleared this device\'s client ID'); };
 
 // Player
 const audio = $('audio');
@@ -275,6 +278,7 @@ $('copyLog').onclick = () => navigator.clipboard.writeText(logLines.map((l) => `
 renderLog(); renderAuth();
 window.addEventListener('load', initGoogle);
 </script>
+<script src="config.js"></script>
 <script src="https://accounts.google.com/gsi/client" async onload="initGoogle()"></script>
 </body>
 </html>
