@@ -2,5 +2,5 @@
 // sign-ins from the JavaScript origins registered for it, and only its test users can sign in.
 // To run your own copy, replace it with your own client ID (see README).
 window.LISTEN_CONFIG = {
-  clientId: '',
+  clientId: '224703513900-sap0g4ic1i7htkv6kel72c5hj9qjjt9u.apps.googleusercontent.com',
 };
