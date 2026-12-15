@@ -60,7 +60,8 @@
 
 <h2>Log</h2>
 <div class="card">
-  <div class="row" style="margin-bottom:8px"><button id="clearLog">Clear log</button><button id="copyLog">Copy log</button></div>
+  <div class="row" style="margin-bottom:8px"><button id="clearLog">Clear log</button><button id="copyLog">Copy log</button><button class="primary" id="saveLog">Save log to Drive</button></div>
+  <p class="note" id="logNote">While signed in, the log also saves itself to “listen-log PROTOTYPE.txt” in the PROTOTYPE folder a few seconds after anything new happens.</p>
   <pre id="log"></pre>
 </div>
 
@@ -109,6 +110,19 @@ const Drive = (() => {
       const blob = await r.blob();
       return { blob, firstByte, total: performance.now() - started };
     },
+    async saveText(fileName, text, knownId) {
+      const folderName = 'svpstarter Listen PROTOTYPE';
+      let [folder] = await find(`name='${esc(folderName)}' and mimeType='${FOLDER}' and 'root' in parents and trashed=false`);
+      if (!folder) folder = await (await call(`${API}/files?fields=id,name`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: folderName, mimeType: FOLDER, parents: ['root'] }) })).json();
+      if (knownId) {
+        await call(`${UPLOAD}/files/${knownId}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'text/plain' }, body: text });
+        return knownId;
+      }
+      const boundary = 'proto' + Math.random().toString(16).slice(2);
+      const multipart = `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ name: fileName, parents: [folder.id], mimeType: 'text/plain' })}\r\n--${boundary}\r\nContent-Type: text/plain\r\n\r\n${text}\r\n--${boundary}--`;
+      return (await (await call(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart })).json()).id;
+    },
     // knownId: the file this device created before. Drive's name search can miss a file created
     // seconds ago, so looking it up by name alone makes duplicates.
     async writeSync(entry, knownId) {
@@ -151,6 +165,24 @@ function log(message, tone = '') {
   logLines = logLines.slice(-400);
   store.set('log', logLines);
   renderLog();
+  clearTimeout(logTimer);
+  logTimer = setTimeout(() => saveLog('auto'), 5000);
+}
+let logTimer = null, logSaving = Promise.resolve();
+const logText = () => logLines.map((l) => `${clock(l.t)} · ${l.screen} · ${l.message}`).join('\n') + '\n';
+function saveLog(why) {
+  if (!Drive.authed()) { if (why !== 'auto') $('logNote').textContent = 'Sign in first, then save the log.'; return logSaving; }
+  logSaving = logSaving.catch(() => {}).then(async () => {
+    try {
+      const id = await Drive.saveText('listen-log PROTOTYPE.txt', logText(), store.get('logFile', null));
+      store.set('logFile', id);
+      $('logNote').textContent = `Log saved to Drive at ${clock(Date.now())} (${logLines.length} lines).`;
+    } catch (error) {
+      if (store.get('logFile', null) && /404/.test(error.message)) store.set('logFile', null); // file deleted in Drive: make a new one next time
+      $('logNote').textContent = `Couldn't save the log to Drive: ${error.message}`;
+    }
+  });
+  return logSaving;
 }
 function renderLog() {
   $('log').innerHTML = logLines.slice().reverse().map((l) =>
@@ -288,6 +320,7 @@ $('sync').onclick = async () => {
 };
 
 $('clearLog').onclick = () => { logLines = []; store.set('log', logLines); renderLog(); };
+$('saveLog').onclick = () => saveLog('tap');
 $('copyLog').onclick = () => navigator.clipboard.writeText(logLines.map((l) => `${clock(l.t)} · ${l.screen} · ${l.message}`).join('\n')).then(() => log('Copied log'));
 
 renderLog(); renderAuth();
