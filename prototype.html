@@ -109,12 +109,14 @@ const Drive = (() => {
       const blob = await r.blob();
       return { blob, firstByte, total: performance.now() - started };
     },
-    async writeSync(entry) {
+    // knownId: the file this device created before. Drive's name search can miss a file created
+    // seconds ago, so looking it up by name alone makes duplicates.
+    async writeSync(entry, knownId) {
       const folderName = 'svpstarter Listen PROTOTYPE', fileName = 'listen-sync PROTOTYPE.json';
       let [folder] = await find(`name='${esc(folderName)}' and mimeType='${FOLDER}' and 'root' in parents and trashed=false`);
       if (!folder) folder = await (await call(`${API}/files?fields=id,name`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: folderName, mimeType: FOLDER, parents: ['root'] }) })).json();
-      let [file] = await find(`name='${esc(fileName)}' and '${folder.id}' in parents and trashed=false`);
+      let file = knownId ? { id: knownId } : (await find(`name='${esc(fileName)}' and '${folder.id}' in parents and trashed=false`))[0];
       let data = { entries: [] };
       if (file) data = await (await call(`${API}/files/${file.id}?alt=media`)).json();
       data.entries.push(entry);
@@ -126,7 +128,7 @@ const Drive = (() => {
         const multipart = `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ name: fileName, parents: [folder.id], mimeType: 'application/json' })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
         file = await (await call(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart })).json();
       }
-      return { folder: folder.name, file: fileName, count: data.entries.length };
+      return { folder: folder.name, file: fileName, id: file.id, count: data.entries.length };
     },
   };
 })();
@@ -264,9 +266,13 @@ setInterval(renderNow, 5000);
 document.addEventListener('visibilitychange', () => log(`Screen ${document.visibilityState === 'visible' ? 'came back' : 'went away'}`));
 
 // Sync file
+let syncing = Promise.resolve();
 $('sync').onclick = async () => {
   try {
-    const result = await Drive.writeSync({ at: new Date().toISOString(), from: navigator.userAgent.slice(0, 80) });
+    const write = () => Drive.writeSync({ at: new Date().toISOString(), from: navigator.userAgent.slice(0, 80) }, store.get('syncFile', null));
+    syncing = syncing.catch(() => {}).then(write);  // one write at a time
+    const result = await syncing;
+    store.set('syncFile', result.id);
     $('syncState').innerHTML = `<dt>Folder</dt><dd>${result.folder}</dd><dt>File</dt><dd>${result.file}</dd><dt>Entries</dt><dd>${result.count}</dd>`;
     log(`Wrote sync entry #${result.count}`, 'good');
   } catch (error) { log(`Sync write failed: ${error.message}`, 'bad'); }
