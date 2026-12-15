@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f5fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121218" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Listen">
+  <meta name="description" content="Play a Google Drive folder of MP3s on your phone.">
+  <title>Listen</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="config.js"></script>
+  <script type="module" src="js/app.js"></script>
+  <script src="https://accounts.google.com/gsi/client" async onload="window.listenGoogleLoaded && window.listenGoogleLoaded()"></script>
+</head>
+<body>
+  <main>
+    <header class="head">
+      <div class="head-copy">
+        <h1>Listen</h1>
+        <p id="subtitle" class="subtitle">Your music in Google Drive</p>
+      </div>
+      <button id="refresh" class="icon" data-action="refresh" aria-label="Reload the song list"></button>
+      <button id="settingsBtn" class="icon" data-action="openSettings" aria-label="Settings"></button>
+    </header>
+
+    <div id="banners" class="banners" aria-live="polite"></div>
+
+    <div class="actions">
+      <button id="playAll" class="primary" data-action="playAll" disabled></button>
+      <button id="shuffleAll" data-action="shuffleAll" disabled></button>
+    </div>
+
+    <div class="tools">
+      <label class="search">
+        <span class="search-icon"></span>
+        <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search">
+      </label>
+      <select id="sort" aria-label="Sort"></select>
+    </div>
+    <div id="chips" class="chips" role="group" aria-label="Show"></div>
+
+    <ol id="tracks" class="tracks"></ol>
+    <p id="empty" class="empty" hidden></p>
+  </main>
+
+  <div id="bar" class="bar" hidden>
+    <div class="bar-progress"><div id="barProgress"></div></div>
+    <button class="bar-main" data-action="openPlayer" aria-label="Open the player">
+      <span id="barFaces"></span>
+      <span class="copy"><span id="barTitle" class="title"></span><span id="barMeta" class="meta"></span></span>
+    </button>
+    <button id="barToggle" class="icon big" data-action="toggle" aria-label="Play"></button>
+    <button id="barNext" class="icon" data-action="next" aria-label="Next"></button>
+  </div>
+
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
+</body>
+</html>

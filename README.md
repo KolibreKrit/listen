@@ -4,7 +4,25 @@ A lightweight music player for a Google Drive folder of MP3s. It runs entirely i
 it signs in with your Google account, plays straight from Drive, and needs no server or computer
 left awake.
 
-`prototype.html` is a throwaway feasibility check. The real player will replace it.
+**Try it without an account:** [the demo](https://kolibrekrit.github.io/listen/?demo) plays a
+few made-up songs and keeps nothing.
+
+## What it does
+
+- Lists the MP3s in one Drive folder, with search, sorting (recently saved, title, singer, most
+  and recently played) and filters (favorites, songs on this phone, and any statuses a companion
+  tool supplies).
+- Play, Shuffle, Previous/Next, repeat, seeking and an Up next list. Songs keep playing with the
+  screen locked, the next one starts by itself, and the lock screen has Previous and Next.
+- Gets the next two songs ready ahead of time and, unless you turn it off, keeps each song on the
+  phone after playing it. Songs on the phone play with no connection and no sign-in; Settings can
+  download the whole folder or clear it.
+- Stars and play counts, saved to a private folder in your Drive ("Listen app data"). A play
+  counts after 30 seconds or half the song, whichever comes first.
+- Add it to your Home Screen (Share → Add to Home Screen) to open it like an app.
+
+Google sign-in lasts an hour. After that the page keeps playing songs already on the phone or
+already fetched, and the next one it needs from Drive asks you to sign in again with one tap.
 
 ## Run your own copy
 
@@ -27,7 +45,9 @@ read by you. Setting one up takes about 10 minutes.
 7. In **Clients → Create client**, choose **Web application**. Under **Authorized JavaScript
    origins**, add `https://<your-username>.github.io` (exactly that: no path, no trailing slash).
    You need no redirect URIs.
-8. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) into `config.js` and push.
+8. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) into `config.js`, set
+   `folder` there to the name or link of your music folder (or remove the line to be asked), and
+   push.
 
 The first time you sign in, Google warns that it hasn't verified the app. That's expected for an
 app in Testing that only you use: choose **Continue**.
@@ -37,3 +57,52 @@ app in Testing that only you use: choose **Continue**.
 Yes. A web client ID is public by design: every site that uses Google sign-in includes one in
 its page. Google only accepts sign-ins from the origins you registered in step 7, and only from
 the test users you added in step 5. There is no client secret anywhere in this setup.
+
+## Files in your Drive
+
+The player reads your music folder and never changes it. Everything it writes goes in one
+folder it creates, "Listen app data" (rename it in `config.js` with `appFolder`):
+
+- `events-<device>.json`: this device's stars and plays, one numbered event each. Every device
+  writes only its own file, so two phones can't overwrite each other.
+- `log-<device>.txt`: a diagnostic log that saves itself while you're signed in.
+
+### Extras from a companion tool
+
+Another program (on a computer that syncs Drive) can add an `extras.json` and a `pictures`
+folder to "Listen app data". The player reads them if they're there:
+
+```json
+{
+  "version": 1,
+  "source": "svpstarter",
+  "generated_at": "2026-12-14T12:00:00Z",
+  "merged": { "<device>": 41 },
+  "pictures": { "Aria": "aria.png" },
+  "tracks": {
+    "Aria - Northbound.mp3": {
+      "title": "Northbound",
+      "singers": ["Aria"],
+      "song_title": "Northbound",
+      "favorite": true,
+      "plays": 12,
+      "last_played": "2026-12-12T20:00:00Z",
+      "status": { "tone": "bounce", "label": "Needs bounce", "detail": "The song changed since this MP3 was saved." }
+    }
+  }
+}
+```
+
+- `tracks` is keyed by file name. Every field is optional.
+- `favorite`, `plays` and `last_played` are the baseline. `merged` says, per device, the last
+  event number already folded into that baseline, so the player counts only newer events.
+- `status` adds a dot and a filter chip. Its `tone` is `current`, `bounce`, `unknown` or
+  `missing`.
+- `pictures` maps a singer to a file in the `pictures` folder.
+
+## Changing the code
+
+The page is plain HTML, CSS and JavaScript modules with no build step. Open
+`index.html?demo` from any local web server (`python3 -m http.server`) to try changes without
+Google. When you publish a change, raise the number in `js/version.js`: open pages compare it
+with the live copy and offer a Reload.

@@ -1,0 +1,63 @@
+// A stand-in for Google Drive (open the page with ?demo): made-up songs that are short tones,
+// so anyone can try the player, and so the page can be checked without a Google account.
+const names = [
+  'Aria & Kestrel - Paper Lanterns.mp3', 'Aria - Northbound.mp3', 'Kestrel - Glass Harbor.mp3',
+  'Mono - Small Hours.mp3', 'Aria & Mono - Second Light.mp3', 'Juniper - Weather Vane.mp3',
+  'Juniper & Kestrel - Lowland.mp3', 'Mono - Static Bloom.mp3',
+];
+const files = names.map((name, i) => ({
+  id: `demo${i + 1}`, name, size: String(1_200_000 + i * 90_000), mimeType: 'audio/mpeg',
+  modifiedTime: new Date(Date.UTC(2026, 11, 14 - i, 12)).toISOString(),
+}));
+
+// A few seconds of a soft chord as a WAV file.
+function tone(seed, seconds = 6) {
+  const rate = 22050, n = rate * seconds, data = new DataView(new ArrayBuffer(44 + n * 2));
+  const text = (at, s) => [...s].forEach((c, i) => data.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); data.setUint32(4, 36 + n * 2, true); text(8, 'WAVEfmt ');
+  data.setUint32(16, 16, true); data.setUint16(20, 1, true); data.setUint16(22, 1, true);
+  data.setUint32(24, rate, true); data.setUint32(28, rate * 2, true); data.setUint16(32, 2, true); data.setUint16(34, 16, true);
+  text(36, 'data'); data.setUint32(40, n * 2, true);
+  const base = 220 * 2 ** ((seed % 7) / 12);
+  for (let i = 0; i < n; i++) {
+    const t = i / rate, fade = Math.min(1, t * 4, (seconds - t) * 4);
+    const v = (Math.sin(2 * Math.PI * base * t) + 0.6 * Math.sin(2 * Math.PI * base * 1.25 * t) + 0.4 * Math.sin(2 * Math.PI * base * 1.5 * t)) / 2;
+    data.setInt16(44 + i * 2, v * fade * 9000, true);
+  }
+  return new Blob([data], { type: 'audio/wav' });
+}
+
+const extras = {
+  version: 1,
+  generated_at: '2026-12-14T12:00:00Z',
+  merged: {},
+  tracks: {
+    [names[0]]: { favorite: true, plays: 4, last_played: '2026-12-13T20:00:00Z', song_title: 'Paper Lanterns' },
+    [names[1]]: { plays: 2, last_played: '2026-12-12T20:00:00Z', status: { tone: 'bounce', label: 'Needs bounce', detail: 'The song changed since this MP3 was saved.' } },
+    [names[3]]: { status: { tone: 'unknown', label: 'Earlier version', detail: 'An older MP3 of Small Hours.' } },
+  },
+};
+
+export function createDemoDrive() {
+  const written = new Map();
+  let signedIn = true;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  return {
+    configured: true,
+    init: () => true,
+    ready: () => true,
+    authed: () => signedIn,
+    expiresAt: () => Date.now() + 3600_000,
+    signIn: async () => { signedIn = true; },
+    signOut: () => { signedIn = false; },
+    about: async () => ({ emailAddress: 'demo@example.com', displayName: 'Demo' }),
+    findFolder: async (text) => ({ id: 'demo-folder', name: text.trim() || 'Demo songs' }),
+    listAudio: async () => { await wait(200); return files; },
+    download: async (id) => { await wait(300); return tone(Number(id.replace(/\D/g, '')) || 1); },
+    appFiles: async () => [{ id: 'extras', name: 'extras.json', modifiedTime: extras.generated_at, mimeType: 'application/json' },
+      ...[...written.keys()].map((name) => ({ id: name, name, modifiedTime: new Date().toISOString(), mimeType: 'application/json' }))],
+    children: async () => [],
+    readJson: async (id) => (id === 'extras' ? extras : JSON.parse(written.get(id) || 'null')),
+    writeFile: async (name, text) => { written.set(name, text); return name; },
+  };
+}
