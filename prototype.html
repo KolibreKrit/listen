@@ -28,7 +28,7 @@
 </style>
 </head>
 <body>
-<h1>Listen prototype <span class="note">(throwaway)</span></h1>
+<h1>Listen prototype <span class="note">(throwaway · version 5)</span></h1>
 <p class="note">This page checks whether a Listen page with no Mac behind it can work on your phone. It answers four questions: does Google sign-in work, and how often does it ask again? Does a song start quickly when it downloads from Drive? Does the next song start while the screen is locked? Can the page save a small sync file to a private Drive folder? Everything it does goes into the log at the bottom, which survives reloads, so you can read it after unlocking.</p>
 
 <h2>1 · Setup</h2>
@@ -159,6 +159,7 @@ const ms = (n) => (n / 1000).toFixed(1) + ' s';
 const clock = (t) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
 let logLines = store.get('log', []);
+const VERSION = 5;
 function log(message, tone = '') {
   const screen = document.visibilityState === 'visible' ? 'screen on' : 'screen off/hidden';
   logLines.push({ t: Date.now(), message, tone, screen });
@@ -325,6 +326,7 @@ $('copyLog').onclick = () => navigator.clipboard.writeText(logLines.map((l) => `
 
 renderLog(); renderAuth();
 window.addEventListener('load', initGoogle);
+log(`Opened page version ${VERSION}`);
 </script>
 <script src="config.js"></script>
 <script src="https://accounts.google.com/gsi/client" async onload="initGoogle()"></script>
