@@ -18,7 +18,31 @@ const diag = createLog();
 const log = diag.log;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const time = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const timeFmt = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' });
+const dateTimeFmt = new Intl.DateTimeFormat([], { dateStyle: 'short', timeStyle: 'medium' });
+const time = (t) => timeFmt.format(t);
+
+const els = {
+  subtitle: $('subtitle'),
+  playAll: $('playAll'),
+  shuffleAll: $('shuffleAll'),
+  refresh: $('refresh'),
+  settingsBtn: $('settingsBtn'),
+  banners: $('banners'),
+  search: $('search'),
+  sort: $('sort'),
+  chips: $('chips'),
+  tracks: $('tracks'),
+  empty: $('empty'),
+  bar: $('bar'),
+  barProgress: $('barProgress'),
+  barFaces: $('barFaces'),
+  barTitle: $('barTitle'),
+  barMeta: $('barMeta'),
+  barToggle: $('barToggle'),
+  barNext: $('barNext'),
+  sheet: $('sheet'),
+};
 
 const ui = {
   search: '',
@@ -37,6 +61,10 @@ const ui = {
   seeking: false,
 };
 let tracks = [];
+let trackById = new Map();
+let tracksGen = 0;
+let offlineGen = 0;
+let picGen = 0;
 let wasAuthed = false;
 
 const drive = demo ? (await import('./demo.js')).createDemoDrive() : createDrive({ clientId: config.clientId, appFolderName, onAuth });
@@ -55,6 +83,18 @@ function onAuth(kind) {
 
 // ---------- Pictures ----------
 const pictureUrls = new Map(); // singer → object URL | 'loading' | 'none'
+const initialsCache = new Map(); // singer → precomputed initials face HTML
+let picFlushScheduled = false;
+function flushPictures() {
+  if (picFlushScheduled) return;
+  picFlushScheduled = true;
+  queueMicrotask(() => {
+    picFlushScheduled = false;
+    picGen++;
+    render();
+    player.refreshSession();
+  });
+}
 function picture(singer) {
   const known = pictureUrls.get(singer);
   if (known) return known.startsWith('blob:') ? known : null;
@@ -66,19 +106,29 @@ function picture(singer) {
     if (!blob && drive.authed()) { blob = await drive.download(file.id); await offline.keepPicture(file.id, file.modified, blob).catch(() => {}); }
     if (!blob) { pictureUrls.delete(singer); return; }
     pictureUrls.set(singer, URL.createObjectURL(blob));
-    render();
-    player.refreshSession();
+    flushPictures();
   })().catch(() => pictureUrls.set(singer, 'none'));
   return null;
 }
 const hue = (s) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-function faces(track, size = '') {
+function initialsFace(singer) {
+  let html = initialsCache.get(singer);
+  if (!html) {
+    const letters = singer.replace(/[^\p{L}\p{N} ]/gu, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '♪';
+    html = `<span class="face initials" style="--h:${hue(singer)}">${esc(letters)}</span>`;
+    initialsCache.set(singer, html);
+  }
+  return html;
+}
+function faceItems(track) {
   const singers = track.singers.length ? track.singers.slice(0, 3) : [track.title];
-  return `<span class="faces ${size}" aria-hidden="true">${singers.map((s) => {
+  return singers.map((s) => {
     const url = picture(s);
-    return url ? `<img class="face" src="${esc(url)}" alt="">`
-      : `<span class="face initials" style="--h:${hue(s)}">${esc(s.replace(/[^\p{L}\p{N} ]/gu, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '♪')}</span>`;
-  }).join('')}</span>`;
+    return url ? `<img class="face" src="${esc(url)}" alt="" decoding="async">` : initialsFace(s);
+  }).join('');
+}
+function faces(track, size = '') {
+  return `<span class="faces ${size}" aria-hidden="true">${faceItems(track)}</span>`;
 }
 
 // ---------- Player ----------
@@ -90,7 +140,7 @@ async function source(track, signal) {
   const blob = await drive.download(track.id, signal);
   log(`Downloaded “${track.title}”: ${lib.megabytes(blob.size)} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
   if (ui.keep && offline.usable) {
-    offline.keepSong(track, blob).then(() => { ui.offline.add(track.id); render(); })
+    offline.keepSong(track, blob).then(() => { ui.offline.add(track.id); offlineGen++; render(); })
       .catch((error) => log(`Couldn't keep “${track.title}” on this phone: ${error.message}`));
   }
   return blob;
@@ -119,10 +169,15 @@ function withDrive(track, action) {
 }
 
 // ---------- Library ----------
-function build() {
+function build({ silent = false } = {}) {
   const extras = sync.extras()?.tracks || {};
   tracks = ui.files.map((f) => lib.makeTrack(f, extras[f.name]));
-  player.setTracks(tracks);
+  trackById = new Map(tracks.map((t) => [t.id, t]));
+  tracksGen++;
+  rowPool.clear();
+  renderedIds = [];
+  prevCurrentId = null;
+  player.setTracks(tracks, { silent });
 }
 
 async function refresh() {
@@ -140,8 +195,9 @@ async function refresh() {
     ui.files = files.map(({ id, name, size, modifiedTime, mimeType }) => ({ id, name, size, modifiedTime, mimeType }));
     store.set('files', ui.files);
     ui.refreshedAt = Date.now();
-    build();
+    build({ silent: true });
     ui.offline = await offline.songs(tracks);
+    offlineGen++;
     log(`Loaded ${tracks.length} songs from “${ui.folder.name}”`);
   } catch (error) {
     if (!(error instanceof SignInNeeded)) {
@@ -154,11 +210,53 @@ async function refresh() {
   }
 }
 
+let visCache = null;
 function visible() {
+  const heardGen = sync.version();
+  if (visCache
+    && visCache.tracksGen === tracksGen
+    && visCache.offlineGen === offlineGen
+    && visCache.heardGen === heardGen
+    && visCache.search === ui.search
+    && visCache.filter === ui.filter
+    && visCache.sort === ui.sort) {
+    return visCache;
+  }
   const heard = sync.heard();
   const all = lib.filters(tracks, heard, ui.offline);
-  const chosen = all.find((f) => f.key === ui.filter) || all[0];
-  return { all, list: lib.sort(lib.search(tracks.filter(chosen.test), ui.search), ui.sort, heard) };
+  let favorites = 0, plays = 0;
+  for (const t of tracks) {
+    const h = heard.get(t.name);
+    if (h) {
+      if (h.favorite) favorites++;
+      if (h.plays) plays += h.plays;
+    }
+  }
+  const onlyHeardChanged = visCache
+    && visCache.tracksGen === tracksGen
+    && visCache.offlineGen === offlineGen
+    && visCache.search === ui.search
+    && visCache.filter === ui.filter
+    && visCache.sort === ui.sort;
+  const onlyOfflineChanged = visCache
+    && visCache.tracksGen === tracksGen
+    && visCache.heardGen === heardGen
+    && visCache.search === ui.search
+    && visCache.filter === ui.filter
+    && visCache.sort === ui.sort;
+
+  let list;
+  if (onlyHeardChanged && ui.filter !== 'favorites' && ui.sort !== 'plays' && ui.sort !== 'played') {
+    list = visCache.list;
+  } else if (onlyOfflineChanged && ui.filter !== 'offline') {
+    list = visCache.list;
+  } else {
+    const chosen = all.find((f) => f.key === ui.filter) || all[0];
+    const filtered = chosen.key === 'all' ? tracks : tracks.filter(chosen.test);
+    list = lib.sort(lib.search(filtered, ui.search), ui.sort, heard);
+  }
+  visCache = { tracksGen, offlineGen, heardGen, search: ui.search, filter: ui.filter, sort: ui.sort, all, list, favorites, plays };
+  return visCache;
 }
 
 // ---------- Rendering ----------
@@ -171,31 +269,39 @@ function redraw(container, html) {
   if (focused) container.querySelector(`input[name="${focused}"]`)?.focus();
 }
 function render() {
-  renderHead();
+  const view = visible();
+  renderHead(view);
   renderBanners();
-  renderList();
+  renderList(view);
   renderBar();
   renderSheet();
   renderTime();
 }
 
-function renderHead() {
-  const heard = sync.heard();
-  const favorites = tracks.filter((t) => heard.get(t.name)?.favorite).length;
-  const plays = tracks.reduce((n, t) => n + (heard.get(t.name)?.plays || 0), 0);
-  $('subtitle').textContent = tracks.length
+let lastSubtitle = '', lastEmptyDisabled = null, lastRefreshing = null;
+function renderHead(view = visible()) {
+  const subtitle = tracks.length
     ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} in ${ui.folder?.name || 'your folder'}` +
-      (favorites ? ` · ${favorites} ${favorites === 1 ? 'favorite' : 'favorites'}` : '') + (plays ? ` · ${plays} ${plays === 1 ? 'play' : 'plays'}` : '')
+      (view.favorites ? ` · ${view.favorites} ${view.favorites === 1 ? 'favorite' : 'favorites'}` : '') +
+      (view.plays ? ` · ${view.plays} ${view.plays === 1 ? 'play' : 'plays'}` : '')
     : ui.refreshing ? 'Reading your folder…' : 'Your music in Google Drive';
-  const empty = !visible().list.length;
-  $('playAll').disabled = empty;
-  $('shuffleAll').disabled = empty;
-  $('refresh').classList.toggle('spinning', ui.refreshing);
+  if (subtitle !== lastSubtitle) { els.subtitle.textContent = subtitle; lastSubtitle = subtitle; }
+  const empty = !view.list.length;
+  if (empty !== lastEmptyDisabled) {
+    els.playAll.disabled = empty;
+    els.shuffleAll.disabled = empty;
+    lastEmptyDisabled = empty;
+  }
+  if (ui.refreshing !== lastRefreshing) {
+    els.refresh.classList.toggle('spinning', ui.refreshing);
+    lastRefreshing = ui.refreshing;
+  }
 }
 
 function banner(tone, text, action = '', label = '') {
   return `<div class="banner" data-tone="${tone}"><span>${text}</span>${action ? `<button class="small" data-action="${action}">${label}</button>` : ''}</div>`;
 }
+let lastBannersHtml = null;
 function renderBanners() {
   const out = [];
   if (ui.update) out.push(banner('info', 'A newer version of Listen is ready.', 'reload', 'Reload'));
@@ -209,145 +315,551 @@ function renderBanners() {
   if (ui.error) out.push(banner('warn', esc(ui.error), 'dismiss', 'OK'));
   if (drive.authed() && !ui.folder && !config.folder && !demo && !ui.refreshing)
     out.push(`<div class="banner" data-tone="info"><form data-form="folder" class="folder-form"><span>Which Drive folder holds your music?</span><input name="folder" placeholder="Folder name or link" autocomplete="off"><button class="small">Use folder</button></form></div>`);
-  redraw($('banners'), out.join(''));
+  const html = out.join('');
+  if (html === lastBannersHtml) return;
+  lastBannersHtml = html;
+  redraw(els.banners, html);
 }
 
-let listKey = '';
-function renderList() {
-  const { all, list } = visible();
-  const heard = sync.heard();
-  const now = player.current();
-  const key = JSON.stringify([list.map((t) => t.id), all.map((f) => f.count), ui.filter, now?.id, player.state.playing, player.state.loading,
-    [...ui.offline].sort(), list.map((t) => heard.get(t.name)?.favorite), [...pictureUrls.values()].filter((u) => u.startsWith('blob:')).length]);
-  if (key === listKey) return;
-  listKey = key;
-  $('chips').innerHTML = all.filter((f) => f.key === 'all' || f.key === ui.filter || f.count)
-    .map((f) => `<button class="chip" data-action="filter" data-key="${esc(f.key)}" aria-pressed="${f.key === ui.filter}">${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${f.key === 'favorites' ? icon.starFilled : ''}${esc(f.label)}<span class="count">${f.count}</span></button>`).join('');
-  $('tracks').innerHTML = list.map((t, i) => {
-    const current = now?.id === t.id;
-    const fav = !!heard.get(t.name)?.favorite;
-    const lead = current && player.state.loading ? '<span class="spinner"></span>'
-      : current && player.state.playing ? '<span class="equalizer"><i></i><i></i><i></i></span>' : `<span class="number">${i + 1}</span>`;
-    return `<li class="track"${current ? ' data-current' : ''}>
-      <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && player.state.playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.artist}`)}">
-        <span class="lead">${lead}</span>${faces(t)}
-        <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.artist || 'Unknown artist')}</span>${t.status ? `<span class="status" title="${esc(t.status.detail || '')}"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}</span>` : ''}</span></span>
-      </button>
-      ${ui.offline.has(t.id) ? `<span class="kept" title="On this phone">${icon.onPhone}</span>` : ''}
-      <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
-    </li>`;
-  }).join('');
-  $('empty').hidden = !!list.length || !tracks.length;
-  $('empty').textContent = ui.search ? `Nothing matches “${ui.search}”.` : 'No songs here.';
-}
-
-function renderBar() {
-  const t = player.current();
-  $('bar').hidden = !t;
-  document.body.classList.toggle('with-bar', !!t);
-  if (!t) return;
-  const p = player.state.problem;
-  $('barTitle').textContent = t.title;
-  $('barMeta').textContent = p ? p.message : player.state.loading ? 'Loading…' : t.artist;
-  $('barMeta').classList.toggle('problem', !!p);
-  $('barFaces').innerHTML = faces(t);
-  $('barToggle').innerHTML = player.state.playing ? icon.pause : icon.play;
-  $('barToggle').setAttribute('aria-label', player.state.playing ? 'Pause' : 'Play');
-}
-
-function renderTime() {
-  const a = player.audio, d = a.duration, at = a.currentTime || player.state.resumeAt || 0;
-  const share = d > 0 && Number.isFinite(d) ? Math.min(1, at / d) : 0;
-  $('barProgress').style.width = `${share * 100}%`;
-  if (ui.sheet === 'player' && !ui.seeking) {
-    const seek = $('seek');
-    if (seek) { seek.max = Number.isFinite(d) ? d : 0; seek.value = at; seek.style.setProperty('--at', `${share * 100}%`); }
-    if ($('timeAt')) $('timeAt').textContent = lib.clock(at);
-    if ($('timeLeft')) $('timeLeft').textContent = Number.isFinite(d) ? lib.clock(d) : '–:––';
+// ---------- Chips & Song List (surgical DOM updates + reusable row pool) ----------
+let chipKeysSig = '';
+const chipEls = new Map(); // key → { btn, countEl }
+function renderChips(all) {
+  const shown = all.filter((f) => f.key === 'all' || f.key === ui.filter || f.count);
+  const sig = shown.map((f) => `${f.key}\0${f.label}\0${f.tone || ''}`).join('\n');
+  if (sig !== chipKeysSig) {
+    chipKeysSig = sig;
+    chipEls.clear();
+    els.chips.innerHTML = shown.map((f) =>
+      `<button class="chip" data-action="filter" data-key="${esc(f.key)}" aria-pressed="${f.key === ui.filter}">${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${f.key === 'favorites' ? icon.starFilled : ''}${esc(f.label)}<span class="count">${f.count}</span></button>`
+    ).join('');
+    for (const btn of els.chips.children) {
+      chipEls.set(btn.dataset.key, { btn, countEl: btn.querySelector('.count'), count: Number(btn.querySelector('.count').textContent), pressed: btn.getAttribute('aria-pressed') === 'true' });
+    }
+    return;
+  }
+  for (const f of shown) {
+    const entry = chipEls.get(f.key);
+    if (!entry) continue;
+    const pressed = f.key === ui.filter;
+    if (entry.pressed !== pressed) { entry.btn.setAttribute('aria-pressed', String(pressed)); entry.pressed = pressed; }
+    if (entry.count !== f.count) { entry.countEl.textContent = String(f.count); entry.count = f.count; }
   }
 }
 
+const rowPool = new Map(); // id → row descriptor
+let renderedIds = [];
+let prevCurrentId = null;
+let lastListHeardGen = -1;
+let lastListOfflineGen = -1;
+let lastListPicGen = -1;
+let lastListPlaying = null;
+let lastListLoading = null;
+
+function leadHtml(index, current, playing, loading) {
+  if (current && loading) return '<span class="spinner"></span>';
+  if (current && playing) return '<span class="equalizer"><i></i><i></i><i></i></span>';
+  return `<span class="number">${index + 1}</span>`;
+}
+
+function rowHtml(t, index, current, playing, loading, fav, kept) {
+  return `<li class="track"${current ? ' data-current' : ''}>
+    <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.artist}`)}">
+      <span class="lead">${leadHtml(index, current, playing, loading)}</span>${faces(t)}
+      <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.artist || 'Unknown artist')}</span>${t.status ? `<span class="status" title="${esc(t.status.detail || '')}"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}</span>` : ''}</span></span>
+    </button>
+    ${kept ? `<span class="kept" title="On this phone">${icon.onPhone}</span>` : ''}
+    <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
+  </li>`;
+}
+
+function indexRow(li, t, index, current, playing, loading, fav, kept) {
+  const mainBtn = li.firstElementChild;
+  const leadEl = mainBtn.firstElementChild;
+  const facesEl = leadEl.nextElementSibling;
+  const starBtn = li.lastElementChild;
+  const keptEl = mainBtn.nextElementSibling === starBtn ? null : mainBtn.nextElementSibling;
+  const row = { li, t, mainBtn, leadEl, facesEl, keptEl, starBtn, index, current, playing, loading, fav, kept, picVer: picGen };
+  rowPool.set(t.id, row);
+  return row;
+}
+
+const rowTemplate = document.createElement('template');
+function createRow(t, index, current, playing, loading, fav, kept) {
+  rowTemplate.innerHTML = rowHtml(t, index, current, playing, loading, fav, kept);
+  return indexRow(rowTemplate.content.firstElementChild, t, index, current, playing, loading, fav, kept);
+}
+
+function patchRowPlayState(row, index, current, playing, loading) {
+  const leadChanged = row.current !== current
+    || (current && (row.playing !== playing || row.loading !== loading))
+    || (!current && row.index !== index);
+  if (row.current !== current) {
+    if (current) row.li.setAttribute('data-current', '');
+    else row.li.removeAttribute('data-current');
+  }
+  if (leadChanged) {
+    if (!current && !row.current && row.leadEl.firstElementChild?.className === 'number') {
+      row.leadEl.firstElementChild.textContent = String(index + 1);
+    } else {
+      row.leadEl.innerHTML = leadHtml(index, current, playing, loading);
+    }
+  }
+  const wasPlaying = row.current && row.playing;
+  const isPlaying = current && playing;
+  if (wasPlaying !== isPlaying) {
+    row.mainBtn.setAttribute('aria-label', isPlaying ? `Pause ${row.t.title}` : `Play ${row.t.title} by ${row.t.artist}`);
+  }
+  row.index = index;
+  row.current = current;
+  row.playing = playing;
+  row.loading = loading;
+}
+
+function patchRowFav(row, fav) {
+  if (row.fav === fav) return;
+  row.fav = fav;
+  row.starBtn.setAttribute('aria-pressed', String(fav));
+  row.starBtn.setAttribute('aria-label', fav ? `Remove ${row.t.title} from favorites` : `Add ${row.t.title} to favorites`);
+  row.starBtn.innerHTML = fav ? icon.starFilled : icon.star;
+}
+
+function patchRowKept(row, kept) {
+  if (row.kept === kept) return;
+  row.kept = kept;
+  if (kept) {
+    const span = document.createElement('span');
+    span.className = 'kept';
+    span.title = 'On this phone';
+    span.innerHTML = icon.onPhone;
+    row.li.insertBefore(span, row.starBtn);
+    row.keptEl = span;
+  } else if (row.keptEl) {
+    row.keptEl.remove();
+    row.keptEl = null;
+  }
+}
+
+function patchRowFaces(row) {
+  if (row.picVer === picGen) return;
+  row.picVer = picGen;
+  rowTemplate.innerHTML = faces(row.t);
+  const nextFaces = rowTemplate.content.firstElementChild;
+  row.facesEl.replaceWith(nextFaces);
+  row.facesEl = nextFaces;
+}
+
+function sameIds(list) {
+  if (list.length !== renderedIds.length) return false;
+  for (let i = 0; i < list.length; i++) if (list[i].id !== renderedIds[i]) return false;
+  return true;
+}
+
+let lastEmptyHidden = null, lastEmptyText = '';
+function renderList(view = visible()) {
+  const { all, list } = view;
+  renderChips(all);
+
+  const heard = sync.heard();
+  const heardGen = sync.version();
+  const now = player.current();
+  const nowId = now?.id || null;
+  const playing = player.state.playing;
+  const loading = player.state.loading;
+
+  if (sameIds(list)) {
+    // Fast path: list order is unchanged — patch only the specific rows whose state changed!
+    if (nowId !== prevCurrentId || playing !== lastListPlaying || loading !== lastListLoading) {
+      if (prevCurrentId && prevCurrentId !== nowId) {
+        const oldRow = rowPool.get(prevCurrentId);
+        if (oldRow) patchRowPlayState(oldRow, oldRow.index, false, false, false);
+      }
+      if (nowId) {
+        const curRow = rowPool.get(nowId);
+        if (curRow) patchRowPlayState(curRow, curRow.index, true, playing, loading);
+      }
+      prevCurrentId = nowId;
+      lastListPlaying = playing;
+      lastListLoading = loading;
+    }
+    if (heardGen !== lastListHeardGen) {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        const row = rowPool.get(t.id);
+        if (row) patchRowFav(row, !!heard.get(t.name)?.favorite);
+      }
+      lastListHeardGen = heardGen;
+    }
+    if (offlineGen !== lastListOfflineGen) {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        const row = rowPool.get(t.id);
+        if (row) patchRowKept(row, ui.offline.has(t.id));
+      }
+      lastListOfflineGen = offlineGen;
+    }
+    if (picGen !== lastListPicGen) {
+      for (let i = 0; i < list.length; i++) {
+        const row = rowPool.get(list[i].id);
+        if (row) patchRowFaces(row);
+      }
+      lastListPicGen = picGen;
+    }
+  } else if (rowPool.size === 0 && list.length > 0) {
+    // Cold initial render: parse all rows in one native innerHTML batch, then index into rowPool.
+    els.tracks.innerHTML = list.map((t, i) =>
+      rowHtml(t, i, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id))
+    ).join('');
+    const children = els.tracks.children;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      indexRow(children[i], t, i, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id));
+    }
+    renderedIds = list.map((t) => t.id);
+    prevCurrentId = nowId;
+    lastListPlaying = playing;
+    lastListLoading = loading;
+    lastListHeardGen = heardGen;
+    lastListOfflineGen = offlineGen;
+    lastListPicGen = picGen;
+  } else {
+    // Order/filter/search changed: reuse existing <li> nodes from rowPool without re-parsing HTML!
+    const frag = document.createDocumentFragment();
+    const nextIds = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      nextIds[i] = t.id;
+      const isCur = nowId === t.id;
+      const fav = !!heard.get(t.name)?.favorite;
+      const kept = ui.offline.has(t.id);
+      let row = rowPool.get(t.id);
+      if (!row) {
+        row = createRow(t, i, isCur, playing, loading, fav, kept);
+      } else {
+        patchRowPlayState(row, i, isCur, playing, loading);
+        patchRowFav(row, fav);
+        patchRowKept(row, kept);
+        patchRowFaces(row);
+      }
+      frag.appendChild(row.li);
+    }
+    els.tracks.replaceChildren(frag);
+    renderedIds = nextIds;
+    prevCurrentId = nowId;
+    lastListPlaying = playing;
+    lastListLoading = loading;
+    lastListHeardGen = heardGen;
+    lastListOfflineGen = offlineGen;
+    lastListPicGen = picGen;
+  }
+
+  const emptyHidden = !!list.length || !tracks.length;
+  if (emptyHidden !== lastEmptyHidden) { els.empty.hidden = emptyHidden; lastEmptyHidden = emptyHidden; }
+  const emptyText = ui.search ? `Nothing matches “${ui.search}”.` : 'No songs here.';
+  if (emptyText !== lastEmptyText) { els.empty.textContent = emptyText; lastEmptyText = emptyText; }
+}
+
+// ---------- Bottom Bar ----------
+const lastBar = { shown: null, id: null, title: null, meta: null, problem: null, facesKey: null, playing: null };
+function renderBar() {
+  const t = player.current();
+  const shown = !!t;
+  if (shown !== lastBar.shown) {
+    els.bar.hidden = !shown;
+    document.body.classList.toggle('with-bar', shown);
+    lastBar.shown = shown;
+  }
+  if (!t) return;
+  const p = player.state.problem;
+  const meta = p ? p.message : player.state.loading ? 'Loading…' : t.artist;
+  const isProblem = !!p;
+  if (t.title !== lastBar.title) { els.barTitle.textContent = t.title; lastBar.title = t.title; }
+  if (meta !== lastBar.meta) { els.barMeta.textContent = meta; lastBar.meta = meta; }
+  if (isProblem !== lastBar.problem) { els.barMeta.classList.toggle('problem', isProblem); lastBar.problem = isProblem; }
+  const facesKey = `${t.id}:${picGen}`;
+  if (facesKey !== lastBar.facesKey) { els.barFaces.innerHTML = faces(t); lastBar.facesKey = facesKey; }
+  if (player.state.playing !== lastBar.playing) {
+    els.barToggle.innerHTML = player.state.playing ? icon.pause : icon.play;
+    els.barToggle.setAttribute('aria-label', player.state.playing ? 'Pause' : 'Play');
+    lastBar.playing = player.state.playing;
+  }
+}
+
+// ---------- Time / Progress ----------
+let lastShare = -1, lastAtText = '', lastDurText = '', lastMax = -1;
+function renderTime() {
+  const a = player.audio, d = a.duration, at = a.currentTime || player.state.resumeAt || 0;
+  const share = d > 0 && Number.isFinite(d) ? Math.min(1, at / d) : 0;
+  if (Math.abs(share - lastShare) > 0.0005 || (share === 0 && lastShare !== 0)) {
+    els.barProgress.style.transform = `scaleX(${share})`;
+    lastShare = share;
+  }
+  if (ui.sheet === 'player' && playerEls && !ui.seeking) {
+    const maxVal = Number.isFinite(d) ? d : 0;
+    if (maxVal !== lastMax) { playerEls.seek.max = maxVal; lastMax = maxVal; }
+    playerEls.seek.value = at;
+    playerEls.seek.style.setProperty('--at', `${share * 100}%`);
+    const atText = lib.clock(at);
+    if (atText !== lastAtText) { playerEls.timeAt.textContent = atText; lastAtText = atText; }
+    const durText = Number.isFinite(d) ? lib.clock(d) : '–:––';
+    if (durText !== lastDurText) { playerEls.timeLeft.textContent = durText; lastDurText = durText; }
+  }
+}
+
+// ---------- Persistent Sheets (Player & Settings) ----------
+let sheetKind = null; // 'player' | 'settings' | null
+let playerEls = null;
+let settingsEls = null;
+
 function renderSheet() {
-  const sheet = $('sheet');
-  sheet.hidden = !ui.sheet;
-  document.body.classList.toggle('sheet-open', !!ui.sheet);
+  const sheet = els.sheet;
+  if (!ui.sheet) {
+    if (sheetKind !== null || !sheet.hidden) {
+      sheet.hidden = true;
+      sheet.innerHTML = '';
+      sheetKind = null;
+      playerEls = null;
+      settingsEls = null;
+      document.body.classList.remove('sheet-open');
+    }
+    return;
+  }
+  if (sheet.hidden) {
+    sheet.hidden = false;
+    document.body.classList.add('sheet-open');
+  }
   if (ui.sheet === 'player') renderPlayerSheet(sheet);
   if (ui.sheet === 'settings') renderSettings(sheet);
 }
 
-function renderPlayerSheet(sheet) {
-  const t = player.current();
-  if (!t) { ui.sheet = null; sheet.hidden = true; return; }
-  const s = player.state, fav = !!sync.heard().get(t.name)?.favorite, heard = sync.heard().get(t.name);
-  const upNext = player.upNext(25);
-  const focusId = document.activeElement?.id;
+function mountPlayerSheet(sheet) {
+  sheetKind = 'player';
+  settingsEls = null;
   sheet.innerHTML = `<div class="sheet-body player-sheet">
-    <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button><span class="eyebrow">${esc(ui.folder?.name || 'Now playing')}</span><span class="spacer"></span></div>
-    <div class="now">${faces(t, 'large')}
-      <div class="now-copy"><h2>${esc(t.title)}</h2><p>${esc(t.artist)}</p>
-      ${t.status ? `<p class="status"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}${t.status.detail ? ` · ${esc(t.status.detail)}` : ''}</p>` : ''}
-      <p class="fine">${heard?.plays ? `${heard.plays} ${heard.plays === 1 ? 'play' : 'plays'}` : 'Not played yet'}${ui.offline.has(t.id) ? ' · On this phone' : ''}</p></div>
-      <button class="icon star big" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? 'Remove from favorites' : 'Add to favorites'}">${fav ? icon.starFilled : icon.star}</button>
+    <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button><span class="eyebrow"></span><span class="spacer"></span></div>
+    <div class="now"><span class="faces large" aria-hidden="true"></span>
+      <div class="now-copy"><h2></h2><p class="now-artist"></p><p class="status" hidden></p><p class="fine"></p></div>
+      <button class="icon star big" data-action="favorite"></button>
     </div>
-    ${s.problem ? `<p class="problem">${esc(s.problem.message)}${s.problem.signIn ? ' <button class="small" data-action="signIn">Sign in</button>' : ''}</p>` : ''}
+    <p class="problem" hidden></p>
     <div class="seek-row"><span id="timeAt" class="time">0:00</span><input id="seek" type="range" min="0" step="0.1" aria-label="Position"><span id="timeLeft" class="time">–:––</span></div>
     <div class="controls">
-      <button class="icon" id="shuffleBtn" data-action="shuffle" aria-pressed="${s.shuffle}" aria-label="${s.shuffle ? 'Shuffle on' : 'Shuffle off'}">${icon.shuffle}</button>
+      <button class="icon" id="shuffleBtn" data-action="shuffle">${icon.shuffle}</button>
       <button class="icon big" data-action="previous" aria-label="Previous">${icon.previous}</button>
-      <button class="icon huge primary" id="sheetToggle" data-action="toggle" aria-label="${s.playing ? 'Pause' : 'Play'}">${s.loading ? '<span class="spinner"></span>' : s.playing ? icon.pause : icon.play}</button>
+      <button class="icon huge primary" id="sheetToggle" data-action="toggle"></button>
       <button class="icon big" data-action="next" aria-label="Next">${icon.next}</button>
-      <button class="icon" id="repeatBtn" data-action="repeat" aria-pressed="${s.repeat !== 'off'}" aria-label="${{ off: 'Repeat off', all: 'Repeat all', one: 'Repeat this song' }[s.repeat]}">${s.repeat === 'one' ? icon.repeatOne : icon.repeat}</button>
+      <button class="icon" id="repeatBtn" data-action="repeat"></button>
     </div>
     <h3>Up next</h3>
-    ${upNext.length ? `<ol class="up-next">${upNext.map((u) => `<li><button data-action="jump" data-id="${u.id}">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${esc(u.artist)}</span></span>${player.ready(u.id) || ui.offline.has(u.id) ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button></li>`).join('')}</ol>`
-      : `<p class="fine">${s.repeat === 'all' ? 'The list starts again after this song.' : 'This is the last song.'}</p>`}
+    <div class="up-next-wrap"></div>
   </div>`;
-  if (focusId && $(focusId)) $(focusId).focus();
-  const seek = $('seek');
-  seek.addEventListener('input', () => { ui.seeking = true; $('timeAt').textContent = lib.clock(+seek.value); seek.style.setProperty('--at', `${(seek.value / (seek.max || 1)) * 100}%`); });
+  playerEls = {
+    eyebrow: sheet.querySelector('.eyebrow'),
+    nowFaces: sheet.querySelector('.now .faces'),
+    title: sheet.querySelector('.now h2'),
+    artist: sheet.querySelector('.now-artist'),
+    status: sheet.querySelector('.now .status'),
+    fine: sheet.querySelector('.now .fine'),
+    favBtn: sheet.querySelector('.now .star'),
+    problem: sheet.querySelector('p.problem'),
+    timeAt: $('timeAt'),
+    seek: $('seek'),
+    timeLeft: $('timeLeft'),
+    shuffleBtn: $('shuffleBtn'),
+    toggleBtn: $('sheetToggle'),
+    repeatBtn: $('repeatBtn'),
+    upNextWrap: sheet.querySelector('.up-next-wrap'),
+    last: {},
+  };
+  const seek = playerEls.seek;
+  seek.addEventListener('input', () => {
+    ui.seeking = true;
+    const atText = lib.clock(+seek.value);
+    playerEls.timeAt.textContent = atText;
+    lastAtText = atText;
+    seek.style.setProperty('--at', `${(seek.value / (seek.max || 1)) * 100}%`);
+  });
   seek.addEventListener('change', () => { player.seek(+seek.value); ui.seeking = false; });
+  lastAtText = ''; lastDurText = ''; lastMax = -1;
 }
 
-async function renderSettings(sheet) {
-  const email = store.get('email', null);
-  const kept = tracks.filter((t) => ui.offline.has(t.id));
-  const keptBytes = kept.reduce((n, t) => n + t.bytes, 0), allBytes = tracks.reduce((n, t) => n + t.bytes, 0);
-  const d = ui.downloading;
-  const scroll = sheet.querySelector('.sheet-body')?.scrollTop || 0;
-  redraw(sheet, `<div class="sheet-body settings">
+function renderPlayerSheet(sheet) {
+  const t = player.current();
+  if (!t) { ui.sheet = null; renderSheet(); return; }
+  if (sheetKind !== 'player' || !playerEls) mountPlayerSheet(sheet);
+
+  const p = playerEls, last = p.last;
+  const s = player.state;
+  const heard = sync.heard().get(t.name);
+  const fav = !!heard?.favorite;
+
+  const eyebrow = ui.folder?.name || 'Now playing';
+  if (last.eyebrow !== eyebrow) { p.eyebrow.textContent = eyebrow; last.eyebrow = eyebrow; }
+
+  const facesKey = `${t.id}:${picGen}`;
+  if (last.facesKey !== facesKey) { p.nowFaces.innerHTML = faceItems(t); last.facesKey = facesKey; }
+
+  if (last.trackId !== t.id || last.title !== t.title) { p.title.textContent = t.title; last.title = t.title; }
+  if (last.trackId !== t.id || last.artist !== t.artist) { p.artist.textContent = t.artist; last.artist = t.artist; }
+
+  const statusKey = t.status ? `${t.status.tone}\0${t.status.label}\0${t.status.detail || ''}` : '';
+  if (last.statusKey !== statusKey) {
+    last.statusKey = statusKey;
+    p.status.hidden = !t.status;
+    if (t.status) {
+      p.status.innerHTML = `<span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}${t.status.detail ? ` · ${esc(t.status.detail)}` : ''}`;
+    }
+  }
+
+  const fine = `${heard?.plays ? `${heard.plays} ${heard.plays === 1 ? 'play' : 'plays'}` : 'Not played yet'}${ui.offline.has(t.id) ? ' · On this phone' : ''}`;
+  if (last.fine !== fine) { p.fine.textContent = fine; last.fine = fine; }
+
+  if (last.favId !== t.id || last.fav !== fav) {
+    p.favBtn.dataset.id = t.id;
+    p.favBtn.setAttribute('aria-pressed', String(fav));
+    p.favBtn.setAttribute('aria-label', fav ? 'Remove from favorites' : 'Add to favorites');
+    p.favBtn.innerHTML = fav ? icon.starFilled : icon.star;
+    last.favId = t.id;
+    last.fav = fav;
+  }
+
+  const problemKey = s.problem ? `${s.problem.message}\0${!!s.problem.signIn}` : '';
+  if (last.problemKey !== problemKey) {
+    last.problemKey = problemKey;
+    p.problem.hidden = !s.problem;
+    if (s.problem) {
+      p.problem.innerHTML = `${esc(s.problem.message)}${s.problem.signIn ? ' <button class="small" data-action="signIn">Sign in</button>' : ''}`;
+    }
+  }
+
+  if (last.shuffle !== s.shuffle) {
+    p.shuffleBtn.setAttribute('aria-pressed', String(s.shuffle));
+    p.shuffleBtn.setAttribute('aria-label', s.shuffle ? 'Shuffle on' : 'Shuffle off');
+    last.shuffle = s.shuffle;
+  }
+
+  const toggleState = s.loading ? 'loading' : s.playing ? 'playing' : 'paused';
+  if (last.toggleState !== toggleState) {
+    p.toggleBtn.setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
+    p.toggleBtn.innerHTML = s.loading ? '<span class="spinner"></span>' : s.playing ? icon.pause : icon.play;
+    last.toggleState = toggleState;
+  }
+
+  if (last.repeat !== s.repeat) {
+    p.repeatBtn.setAttribute('aria-pressed', String(s.repeat !== 'off'));
+    p.repeatBtn.setAttribute('aria-label', { off: 'Repeat off', all: 'Repeat all', one: 'Repeat this song' }[s.repeat]);
+    p.repeatBtn.innerHTML = s.repeat === 'one' ? icon.repeatOne : icon.repeat;
+    last.repeat = s.repeat;
+  }
+
+  const upNext = player.upNext(25);
+  const upNextKey = `${s.repeat}|${picGen}|${upNext.map((u) => `${u.id}:${player.ready(u.id) || ui.offline.has(u.id) ? 1 : 0}`).join(',')}`;
+  if (last.upNextKey !== upNextKey) {
+    last.upNextKey = upNextKey;
+    p.upNextWrap.innerHTML = upNext.length
+      ? `<ol class="up-next">${upNext.map((u) => `<li><button data-action="jump" data-id="${u.id}">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${esc(u.artist)}</span></span>${player.ready(u.id) || ui.offline.has(u.id) ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button></li>`).join('')}</ol>`
+      : `<p class="fine">${s.repeat === 'all' ? 'The list starts again after this song.' : 'This is the last song.'}</p>`;
+  }
+
+  last.trackId = t.id;
+}
+
+function mountSettings(sheet) {
+  sheetKind = 'settings';
+  playerEls = null;
+  sheet.innerHTML = `<div class="sheet-body settings">
     <div class="sheet-head"><h2>Settings</h2><span class="spacer"></span><button class="icon" data-action="closeSheet" aria-label="Close settings">${icon.close}</button></div>
     <section><h3>Google account</h3>
-      <p>${drive.authed() ? `Signed in${email ? ` as ${esc(email)}` : ''}. Sign-in lasts until ${time(drive.expiresAt())}; after that, the next song that isn’t on this phone asks you to sign in again.` : `Not signed in${email ? ` (last: ${esc(email)})` : ''}.`}</p>
-      <div class="row">${drive.authed() ? '<button data-action="signOut">Sign out</button>' : '<button class="primary" data-action="signIn">Sign in with Google</button>'}</div>
+      <p class="set-account"></p>
+      <div class="row set-account-row"></div>
     </section>
     <section><h3>Music folder</h3>
-      <p>${ui.folder ? `Playing <strong>${esc(ui.folder.name)}</strong>.` : 'No folder chosen yet.'} Any Google Drive folder of MP3s works.</p>
+      <p class="set-folder"></p>
       <form data-form="folder" class="row"><input name="folder" placeholder="Folder name or link" autocomplete="off"><button>Change</button></form>
     </section>
     <section><h3>Songs on this phone</h3>
-      <label class="toggle"><input type="checkbox" data-action="keep" ${ui.keep ? 'checked' : ''}> Keep songs on this phone after playing them</label>
-      <p>${kept.length} of ${tracks.length} songs on this phone (${lib.megabytes(keptBytes)} of ${lib.megabytes(allBytes)}). Songs on this phone play with no connection and no sign-in.</p>
+      <label class="toggle"><input type="checkbox" data-action="keep"> Keep songs on this phone after playing them</label>
+      <p class="set-offline"></p>
       <p class="fine" id="usage"></p>
-      <div class="row">${d ? `<span>Downloading ${d.done} of ${d.total}…</span><button data-action="stopDownload">Stop</button>`
-        : `<button data-action="downloadAll" ${kept.length === tracks.length ? 'disabled' : ''}>Download all</button><button data-action="forgetAll" ${kept.length ? '' : 'disabled'}>Remove all from this phone</button>`}</div>
+      <div class="row set-offline-row"></div>
     </section>
     <section><h3>Favorites and plays</h3>
-      <p>Saved to your Google Drive in the private folder “${esc(appFolderName)}”, one file per device${sync.pending() ? '. Some changes are waiting to be saved' : ''}.${sync.extras() ? ` Includes extras from ${esc(sync.extras().source || 'a companion app')}, updated ${new Date(sync.extras().generated_at).toLocaleString()}.` : ''}</p>
+      <p class="set-sync"></p>
     </section>
     <section><h3>Diagnostics</h3>
       <p class="fine">While you’re signed in, this log saves itself to “${esc(appFolderName)}” as log-${esc(sync.device)}.txt.</p>
       <div class="row"><button data-action="saveLog">Save log now</button><button data-action="copyLog">Copy log</button></div>
-      <pre class="log">${esc(diag.recent(30).join('\n'))}</pre>
+      <pre class="log"></pre>
     </section>
     <p class="fine">Listen version ${VERSION}${demo ? ' · demo' : ''} · <a href="https://github.com/KolibreKrit/listen" target="_blank" rel="noopener">source</a></p>
-  </div>`);
-  sheet.querySelector('.sheet-body').scrollTop = scroll;
-  const usage = await offline.usage();
-  if (usage && $('usage')) $('usage').textContent = `This site uses ${lib.megabytes(usage.used)} of the space your browser allows it.`;
+  </div>`;
+  settingsEls = {
+    account: sheet.querySelector('.set-account'),
+    accountRow: sheet.querySelector('.set-account-row'),
+    folder: sheet.querySelector('.set-folder'),
+    keepCheck: sheet.querySelector('input[data-action="keep"]'),
+    offline: sheet.querySelector('.set-offline'),
+    usage: $('usage'),
+    offlineRow: sheet.querySelector('.set-offline-row'),
+    syncInfo: sheet.querySelector('.set-sync'),
+    logPre: sheet.querySelector('.log'),
+    last: {},
+  };
+  offline.usage().then((usage) => {
+    if (usage && sheetKind === 'settings' && settingsEls?.usage) {
+      settingsEls.usage.textContent = `This site uses ${lib.megabytes(usage.used)} of the space your browser allows it.`;
+    }
+  });
+}
+
+function renderSettings(sheet) {
+  if (sheetKind !== 'settings' || !settingsEls) mountSettings(sheet);
+  const s = settingsEls, last = s.last;
+  const email = store.get('email', null);
+  const authed = drive.authed();
+
+  const accountText = authed
+    ? `Signed in${email ? ` as ${email}` : ''}. Sign-in lasts until ${time(drive.expiresAt())}; after that, the next song that isn’t on this phone asks you to sign in again.`
+    : `Not signed in${email ? ` (last: ${email})` : ''}.`;
+  if (last.accountText !== accountText) { s.account.textContent = accountText; last.accountText = accountText; }
+  if (last.authed !== authed) {
+    s.accountRow.innerHTML = authed ? '<button data-action="signOut">Sign out</button>' : '<button class="primary" data-action="signIn">Sign in with Google</button>';
+    last.authed = authed;
+  }
+
+  const folderHtml = `${ui.folder ? `Playing <strong>${esc(ui.folder.name)}</strong>.` : 'No folder chosen yet.'} Any Google Drive folder of MP3s works.`;
+  if (last.folderHtml !== folderHtml) { s.folder.innerHTML = folderHtml; last.folderHtml = folderHtml; }
+
+  s.keepCheck.checked = ui.keep;
+
+  const offKey = `${tracksGen}:${offlineGen}`;
+  if (last.offKey !== offKey) {
+    last.offKey = offKey;
+    let keptCount = 0, keptBytes = 0, allBytes = 0;
+    for (const t of tracks) {
+      allBytes += t.bytes;
+      if (ui.offline.has(t.id)) { keptCount++; keptBytes += t.bytes; }
+    }
+    last.keptCount = keptCount;
+    s.offline.textContent = `${keptCount} of ${tracks.length} songs on this phone (${lib.megabytes(keptBytes)} of ${lib.megabytes(allBytes)}). Songs on this phone play with no connection and no sign-in.`;
+  }
+
+  const d = ui.downloading;
+  const dlHtml = d
+    ? `<span>Downloading ${d.done} of ${d.total}…</span><button data-action="stopDownload">Stop</button>`
+    : `<button data-action="downloadAll" ${last.keptCount === tracks.length ? 'disabled' : ''}>Download all</button><button data-action="forgetAll" ${last.keptCount ? '' : 'disabled'}>Remove all from this phone</button>`;
+  if (last.dlHtml !== dlHtml) { s.offlineRow.innerHTML = dlHtml; last.dlHtml = dlHtml; }
+
+  const extras = sync.extras();
+  const syncText = `Saved to your Google Drive in the private folder “${appFolderName}”, one file per device${sync.pending() ? '. Some changes are waiting to be saved' : ''}.${extras ? ` Includes extras from ${extras.source || 'a companion app'}, updated ${dateTimeFmt.format(new Date(extras.generated_at))}.` : ''}`;
+  if (last.syncText !== syncText) { s.syncInfo.textContent = syncText; last.syncText = syncText; }
+
+  const logText = diag.recent(30).join('\n');
+  if (last.logText !== logText) { s.logPre.textContent = logText; last.logText = logText; }
 }
 
 // ---------- Actions ----------
-const byId = (id) => tracks.find((t) => t.id === id);
+const byId = (id) => trackById.get(id);
 const actions = {
   play(el) {
     const t = byId(el.dataset.id);
@@ -360,7 +872,7 @@ const actions = {
     const t = byId(el.dataset.id);
     if (t) sync.favorite(t, !sync.heard().get(t.name)?.favorite);
   },
-  filter(el) { ui.filter = ui.filter === el.dataset.key && el.dataset.key !== 'all' ? 'all' : el.dataset.key; render(); },
+  filter(el) { ui.filter = ui.filter === el.dataset.key && el.dataset.key !== 'all' ? 'all' : el.dataset.key; const v = visible(); renderHead(v); renderList(v); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
   shuffleAll() {
     const ids = visible().list.map((t) => t.id);
@@ -373,12 +885,12 @@ const actions = {
   shuffle() { player.setShuffle(!player.state.shuffle); },
   repeat() { player.cycleRepeat(); },
   jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
-  openPlayer() { ui.sheet = 'player'; render(); },
-  openSettings() { ui.sheet = 'settings'; render(); },
-  closeSheet() { ui.sheet = null; render(); },
+  openPlayer() { ui.sheet = 'player'; renderSheet(); renderTime(); },
+  openSettings() { ui.sheet = 'settings'; renderSheet(); },
+  closeSheet() { ui.sheet = null; renderSheet(); },
   signIn() { ui.error = null; withDrive(null, () => render()); },
   signOut() { drive.signOut(); log('Signed out'); render(); },
-  dismiss() { ui.error = null; render(); },
+  dismiss() { ui.error = null; renderBanners(); },
   async reload() {
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
@@ -396,6 +908,7 @@ const actions = {
     const keep = new Set([player.current()?.id].filter(Boolean));
     await offline.forgetSongs(keep);
     ui.offline = await offline.songs(tracks);
+    offlineGen++;
     log('Removed songs from this phone');
     render();
   },
@@ -418,6 +931,7 @@ async function downloadAll() {
       controller = new AbortController();
       await offline.keepSong(t, await drive.download(t.id, controller.signal));
       ui.offline.add(t.id);
+      offlineGen++;
     } catch (error) {
       if (error.name === 'AbortError') break;
       ui.error = error instanceof SignInNeeded ? 'Sign-in ran out during the download. Sign in and choose Download all again.' : `Stopped downloading at “${t.title}”: ${error.message}`;
@@ -463,19 +977,19 @@ document.addEventListener('submit', (event) => {
     }
   });
 });
-$('search').addEventListener('input', (e) => { ui.search = e.target.value; render(); });
-$('search').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; ui.search = ''; render(); } });
-$('sort').innerHTML = lib.SORTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
-$('sort').value = ui.sort;
-$('sort').addEventListener('change', (e) => { ui.sort = e.target.value; store.set('sort', ui.sort); render(); });
-$('playAll').innerHTML = `${icon.play}<span>Play</span>`;
-$('shuffleAll').innerHTML = `${icon.shuffle}<span>Shuffle</span>`;
-$('settingsBtn').innerHTML = icon.settings;
-$('refresh').innerHTML = icon.refresh;
-$('barNext').innerHTML = icon.next;
+els.search.addEventListener('input', (e) => { ui.search = e.target.value; const v = visible(); renderHead(v); renderList(v); });
+els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; ui.search = ''; const v = visible(); renderHead(v); renderList(v); } });
+els.sort.innerHTML = lib.SORTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+els.sort.value = ui.sort;
+els.sort.addEventListener('change', (e) => { ui.sort = e.target.value; store.set('sort', ui.sort); const v = visible(); renderHead(v); renderList(v); });
+els.playAll.innerHTML = `${icon.play}<span>Play</span>`;
+els.shuffleAll.innerHTML = `${icon.shuffle}<span>Shuffle</span>`;
+els.settingsBtn.innerHTML = icon.settings;
+els.refresh.innerHTML = icon.refresh;
+els.barNext.innerHTML = icon.next;
 document.querySelector('.search-icon').innerHTML = icon.search;
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; render(); }
+  if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; renderSheet(); }
   if (e.key === ' ' && e.target === document.body) { e.preventDefault(); actions.toggle(); }
 });
 
@@ -520,7 +1034,7 @@ async function checkVersion() {
     if (ready && !ui.update) {
       ui.update = true;
       log(`Version ${n} is available (running ${VERSION})`);
-      render();
+      renderBanners();
     }
   })().catch(() => {}).finally(() => { versionCheck = null; });
 }
@@ -531,8 +1045,8 @@ document.addEventListener('visibilitychange', () => {
   sync.push();
   render();
 });
-window.addEventListener('online', render);
-window.addEventListener('offline', render);
+window.addEventListener('online', () => { renderBanners(); if (ui.sheet === 'settings') renderSheet(); });
+window.addEventListener('offline', () => { renderBanners(); if (ui.sheet === 'settings') renderSheet(); });
 setInterval(() => {
   const now = drive.authed();
   if (wasAuthed && !now) log('Google sign-in ran out');
@@ -546,9 +1060,10 @@ if ('serviceWorker' in navigator && !demo) navigator.serviceWorker.register('sw.
 
 log(`Opened Listen version ${VERSION}${navigator.standalone ? ' from the Home Screen' : ''}`);
 wasAuthed = drive.authed();
-build();
+build({ silent: true });
 offline.songs(tracks).then((ids) => {
   ui.offline = ids;
+  offlineGen++;
   render();
   const cur = player.current();
   if (cur && ids.has(cur.id)) player.warm(cur);

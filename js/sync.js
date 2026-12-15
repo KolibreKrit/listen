@@ -20,16 +20,27 @@ export function createSync({ drive, onChange, log }) {
   let timer = null;
   let writing = Promise.resolve();
   let heard = listening(extras, [mine, ...others]);
+  let rev = 1;
 
-  const changed = () => { heard = listening(extras, [mine, ...others]); onChange(); };
+  const rebuild = () => { heard = listening(extras, [mine, ...others]); rev++; onChange(); };
 
   function record(type, track, value) {
     const last = mine.events[mine.events.length - 1];
-    mine.events.push({ seq: (last?.seq || 0) + 1, at: new Date().toISOString(), type, track, ...(value === undefined ? {} : { value }) });
+    const event = { seq: (last?.seq || 0) + 1, at: new Date().toISOString(), type, track, ...(value === undefined ? {} : { value }) };
+    mine.events.push(event);
     store.set('events', mine);
     dirty = true;
     store.set('eventsDirty', true);
-    changed();
+    // Apply incrementally in O(1) instead of re-folding every event from every device.
+    let s = heard.get(track);
+    if (!s) { s = { favorite: false, plays: 0, lastPlayed: null }; heard.set(track, s); }
+    if (type === 'favorite') s.favorite = !!value;
+    if (type === 'play') {
+      s.plays += 1;
+      if (!s.lastPlayed || event.at > s.lastPlayed) s.lastPlayed = event.at;
+    }
+    rev++;
+    onChange();
     clearTimeout(timer);
     timer = setTimeout(push, 2000);
   }
@@ -66,12 +77,13 @@ export function createSync({ drive, onChange, log }) {
     store.set('extras', extras);
     store.set('others', others);
     store.set('pictures', pictures);
-    changed();
+    rebuild();
     push();
   }
 
   return {
     heard: () => heard,
+    version: () => rev,
     extras: () => extras,
     // The picture file for a singer, if the extras file names one and it is in pictures/.
     picture: (singer) => pictures[extras?.pictures?.[singer]] || null,

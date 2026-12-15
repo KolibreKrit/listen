@@ -1,5 +1,11 @@
 // Pure functions over the song list and listening history. No DOM, no network.
 
+const fold = (s) => s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const baseCompare = new Intl.Collator(undefined, { sensitivity: 'base' }).compare;
+const exactCompare = new Intl.Collator().compare;
+const isoDesc = (a, b) => (b < a ? -1 : b > a ? 1 : 0);
+const EMPTY_HEARD = Object.freeze({ plays: 0, lastPlayed: '' });
+
 // "Singer & Singer - Title.mp3" → { artist, title }. A file without " - " is all title.
 export function parseName(name) {
   const base = name.replace(/\.[^./]+$/, '');
@@ -10,16 +16,20 @@ export function parseName(name) {
 // One song as the page shows it. `extra` is the optional per-file entry of the extras file.
 export function makeTrack(file, extra) {
   const parsed = parseName(file.name);
+  const title = extra?.title || parsed.title;
+  const artist = extra?.singers?.join(' & ') || parsed.artist;
+  const song = extra?.song_title || null;
   return {
     id: file.id,
     name: file.name,
-    title: extra?.title || parsed.title,
-    artist: extra?.singers?.join(' & ') || parsed.artist,
+    title,
+    artist,
     singers: extra?.singers || (parsed.artist ? parsed.artist.split(/\s+&\s+/) : []),
     bytes: Number(file.size) || 0,
     modified: file.modifiedTime,
-    song: extra?.song_title || null,
+    song,
     status: extra?.status || null,
+    searchText: fold(`${title} ${artist} ${song || ''} ${file.name}`),
   };
 }
 
@@ -52,13 +62,11 @@ export function listening(extras, deviceFiles) {
   return state;
 }
 
-const fold = (s) => s.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
-
 export function search(tracks, query) {
   const words = fold(query).split(/\s+/).filter(Boolean);
   if (!words.length) return tracks;
   return tracks.filter((t) => {
-    const hay = fold([t.title, t.artist, t.song || '', t.name].join(' '));
+    const hay = t.searchText ?? fold(`${t.title} ${t.artist} ${t.song || ''} ${t.name}`);
     return words.every((w) => hay.includes(w));
   });
 }
@@ -72,29 +80,42 @@ export const SORTS = [
 ];
 
 export function sort(tracks, how, heard) {
-  const h = (t) => heard.get(t.name) || { plays: 0, lastPlayed: null };
-  const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+  const h = (t) => heard.get(t.name) || EMPTY_HEARD;
+  const byTitle = (a, b) => baseCompare(a.title, b.title);
   const rules = {
-    saved: (a, b) => (b.modified || '').localeCompare(a.modified || '') || byTitle(a, b),
-    title: (a, b) => byTitle(a, b) || a.artist.localeCompare(b.artist),
-    singers: (a, b) => a.artist.localeCompare(b.artist, undefined, { sensitivity: 'base' }) || byTitle(a, b),
-    plays: (a, b) => h(b).plays - h(a).plays || (h(b).lastPlayed || '').localeCompare(h(a).lastPlayed || '') || byTitle(a, b),
-    played: (a, b) => (h(b).lastPlayed || '').localeCompare(h(a).lastPlayed || '') || byTitle(a, b),
+    saved: (a, b) => isoDesc(a.modified || '', b.modified || '') || byTitle(a, b),
+    title: (a, b) => byTitle(a, b) || exactCompare(a.artist, b.artist),
+    singers: (a, b) => baseCompare(a.artist, b.artist) || byTitle(a, b),
+    plays: (a, b) => h(b).plays - h(a).plays || isoDesc(h(a).lastPlayed || '', h(b).lastPlayed || '') || byTitle(a, b),
+    played: (a, b) => isoDesc(h(a).lastPlayed || '', h(b).lastPlayed || '') || byTitle(a, b),
   };
   return [...tracks].sort(rules[how] || rules.saved);
 }
 
 // Filter chips: All, Favorites, On this phone, then one per status label the extras file uses.
 export function filters(tracks, heard, offline) {
+  let favorites = 0;
+  let kept = 0;
+  const statuses = new Map();
+  for (const t of tracks) {
+    if (heard.get(t.name)?.favorite) favorites++;
+    if (offline.has(t.id)) kept++;
+    const st = t.status;
+    if (st?.label) {
+      const existing = statuses.get(st.label);
+      if (existing) existing.count++;
+      else statuses.set(st.label, { tone: st.tone, count: 1 });
+    }
+  }
   const list = [
-    { key: 'all', label: 'All', test: () => true },
-    { key: 'favorites', label: 'Favorites', test: (t) => !!heard.get(t.name)?.favorite },
-    { key: 'offline', label: 'On this phone', test: (t) => offline.has(t.id) },
+    { key: 'all', label: 'All', count: tracks.length, test: () => true },
+    { key: 'favorites', label: 'Favorites', count: favorites, test: (t) => !!heard.get(t.name)?.favorite },
+    { key: 'offline', label: 'On this phone', count: kept, test: (t) => offline.has(t.id) },
   ];
-  const labels = new Map();
-  for (const t of tracks) if (t.status?.label && !labels.has(t.status.label)) labels.set(t.status.label, t.status.tone);
-  for (const [label, tone] of labels) list.push({ key: 'status:' + label, label, tone, test: (t) => t.status?.label === label });
-  return list.map((f) => ({ ...f, count: tracks.filter(f.test).length }));
+  for (const [label, { tone, count }] of statuses) {
+    list.push({ key: 'status:' + label, label, tone, count, test: (t) => t.status?.label === label });
+  }
+  return list;
 }
 
 // A play counts once the listener has heard half the song or 30 seconds, whichever is less.
