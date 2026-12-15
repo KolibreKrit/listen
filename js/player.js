@@ -23,6 +23,7 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
   const urls = new Map();            // id → object URL for nearby songs
   const inflight = new Map();        // id → { promise, controller } for active downloads
   let listened = 0, lastTime = 0, counted = false, attempt = 0, prefetchGen = 0;
+  let awaiting = false;              // the chosen song is still on its way, and `audio` holds the one before it
 
   const current = () => state.tracks.get(state.order[state.index]) || null;
   const remember = () => store.set('player', { order: state.order, original: state.original, index: state.index,
@@ -101,6 +102,7 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
   }
 
   function handlePlayError(track, why, error) {
+    awaiting = false;
     state.playing = false;
     state.loading = false;
     if (error instanceof SignInNeeded) state.problem = { message: 'Sign in to Google to play songs that aren’t on this phone', signIn: true };
@@ -122,6 +124,7 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       // Fast path: already in memory, so start audio synchronously inside the tap gesture.
       abortExcept(nearbyIds([0, 1, 2]));
       state.loading = false;
+      awaiting = false;
       if (audio.src !== cachedSrc) audio.src = cachedSrc;
       if (at) audio.currentTime = at;
       listened = 0; lastTime = at; counted = false;
@@ -145,10 +148,12 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     abortExcept(new Set([track.id]));
     const pending = url(track);
     state.loading = true;
+    awaiting = true;
     changed(true);
     try {
       const src = await pending;
       if (mine !== attempt) return;
+      awaiting = false;
       if (audio.src !== src) audio.src = src;
       if (at) audio.currentTime = at;
       listened = 0; lastTime = at; counted = false;
@@ -195,12 +200,14 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
   audio.addEventListener('timeupdate', () => {
     const t = audio.currentTime, step = t - lastTime;
     lastTime = t;
-    if (!audio.paused && step > 0 && step < 2) listened += step;
-    if (!counted && listened >= playThreshold(audio.duration)) { counted = true; const track = current(); if (track) onPlayed(track); }
+    // While another song loads, the old one may still be playing: don't count it toward the new one.
+    if (!audio.paused && !awaiting && step > 0 && step < 2) listened += step;
+    if (!counted && !awaiting && listened >= playThreshold(audio.duration)) { counted = true; const track = current(); if (track) onPlayed(track); }
     onChange('time');
     if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; remember(); }, 5000);
   });
   audio.addEventListener('ended', () => {
+    if (awaiting) return; // a song was already chosen and starts when it arrives
     if (state.repeat === 'one') { start(0, 'repeat'); return; }
     if (state.index + 1 >= state.order.length && state.repeat === 'off') { state.playing = false; changed(true); return; }
     api.next('next song');

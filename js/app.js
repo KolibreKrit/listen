@@ -175,7 +175,7 @@ function build({ silent = false } = {}) {
   trackById = new Map(tracks.map((t) => [t.id, t]));
   tracksGen++;
   rowPool.clear();
-  renderedIds = [];
+  renderedIds = null; // the rows on screen are out of date, even if the new list is empty
   prevCurrentId = null;
   player.setTracks(tracks, { silent });
 }
@@ -393,7 +393,7 @@ function createRow(t, index, current, playing, loading, fav, kept) {
 function patchRowPlayState(row, index, current, playing, loading) {
   const leadChanged = row.current !== current
     || (current && (row.playing !== playing || row.loading !== loading))
-    || (!current && row.index !== index);
+    || row.index !== index;
   if (row.current !== current) {
     if (current) row.li.setAttribute('data-current', '');
     else row.li.removeAttribute('data-current');
@@ -450,7 +450,7 @@ function patchRowFaces(row) {
 }
 
 function sameIds(list) {
-  if (list.length !== renderedIds.length) return false;
+  if (!renderedIds || list.length !== renderedIds.length) return false;
   for (let i = 0; i < list.length; i++) if (list[i].id !== renderedIds[i]) return false;
   return true;
 }
@@ -805,6 +805,9 @@ function mountSettings(sheet) {
     logPre: sheet.querySelector('.log'),
     last: {},
   };
+}
+
+function renderUsage() {
   offline.usage().then((usage) => {
     if (usage && sheetKind === 'settings' && settingsEls?.usage) {
       settingsEls.usage.textContent = `This site uses ${lib.megabytes(usage.used)} of the space your browser allows it.`;
@@ -835,6 +838,7 @@ function renderSettings(sheet) {
   const offKey = `${tracksGen}:${offlineGen}`;
   if (last.offKey !== offKey) {
     last.offKey = offKey;
+    renderUsage();
     let keptCount = 0, keptBytes = 0, allBytes = 0;
     for (const t of tracks) {
       allBytes += t.bytes;

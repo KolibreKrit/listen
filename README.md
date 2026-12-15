@@ -47,7 +47,8 @@ read by you. Setting one up takes about 10 minutes.
    You need no redirect URIs.
 8. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) into `config.js`, set
    `folder` there to the name or link of your music folder (or remove the line to be asked), and
-   push.
+   push. If you change `config.js` later, also raise the number in `js/version.js`: phones that
+   have opened the page keep their saved copy until that number goes up.
 
 The first time you sign in, Google warns that it hasn't verified the app. That's expected for an
 app in Testing that only you use: choose **Continue**.
