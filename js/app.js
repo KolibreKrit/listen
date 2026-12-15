@@ -3,7 +3,6 @@
 // decides what to show is in library.js.
 import { store } from './store.js';
 import { createDrive, SignInNeeded } from './drive.js';
-import { createDemoDrive } from './demo.js';
 import { createSync } from './sync.js';
 import { createPlayer } from './player.js';
 import { createLog } from './log.js';
@@ -40,7 +39,7 @@ const ui = {
 let tracks = [];
 let wasAuthed = false;
 
-const drive = demo ? createDemoDrive() : createDrive({ clientId: config.clientId, appFolderName, onAuth });
+const drive = demo ? (await import('./demo.js')).createDemoDrive() : createDrive({ clientId: config.clientId, appFolderName, onAuth });
 const sync = createSync({ drive, log, onChange: () => { render(); } });
 diag.attach(drive, sync.device);
 
@@ -375,7 +374,17 @@ const actions = {
   signIn() { ui.error = null; withDrive(null, () => render()); },
   signOut() { drive.signOut(); log('Signed out'); render(); },
   dismiss() { ui.error = null; render(); },
-  reload() { location.reload(); },
+  async reload() {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+      if (reg?.waiting) {
+        const changed = new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        await Promise.race([changed, new Promise((r) => setTimeout(r, 1500))]);
+      }
+    }
+    location.reload();
+  },
   refresh() { withDrive(null, () => refresh()); },
   keep(el) { ui.keep = el.checked; store.set('keep', ui.keep); },
   async forgetAll() {
@@ -461,12 +470,49 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- Life cycle ----------
+let versionCheck = null;
+function stageWithSw(version) {
+  return new Promise((resolve) => {
+    const sw = navigator.serviceWorker?.controller;
+    if (!sw) { resolve(true); return; }
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve(false), 15_000);
+    channel.port1.onmessage = (e) => { clearTimeout(timer); resolve(!!e.data?.ok); };
+    sw.postMessage({ type: 'STAGE', version }, [channel.port2]);
+  });
+}
+function waitForSwInstall(reg) {
+  const sw = reg.installing || reg.waiting;
+  if (!sw) return Promise.resolve(false);
+  if (sw.state === 'activated' || sw.state === 'installed') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 15_000);
+    const onState = () => {
+      if (sw.state === 'activated' || sw.state === 'installed') { clearTimeout(timer); sw.removeEventListener('statechange', onState); resolve(true); }
+      else if (sw.state === 'redundant') { clearTimeout(timer); sw.removeEventListener('statechange', onState); resolve(false); }
+    };
+    sw.addEventListener('statechange', onState);
+  });
+}
 async function checkVersion() {
-  try {
+  if (ui.update || versionCheck) return;
+  versionCheck = (async () => {
     const live = await (await fetch(`js/version.js?check=${Date.now()}`, { cache: 'no-store' })).text();
     const n = Number(/VERSION\s*=\s*(\d+)/.exec(live)?.[1]);
-    if (n > VERSION && !ui.update) { ui.update = true; log(`Version ${n} is available (running ${VERSION})`); render(); }
-  } catch {}
+    if (!(n > VERSION)) return;
+    let ready = true;
+    if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) await reg.update().catch(() => {});
+      if (reg?.installing || reg?.waiting) ready = await waitForSwInstall(reg);
+      else ready = await stageWithSw(n);
+    }
+    if (ready && !ui.update) {
+      ui.update = true;
+      log(`Version ${n} is available (running ${VERSION})`);
+      render();
+    }
+  })().catch(() => {}).finally(() => { versionCheck = null; });
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
