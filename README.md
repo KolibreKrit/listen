@@ -17,6 +17,12 @@ few made-up songs and keeps nothing.
   as a smaller file, the smaller one is listed.
 - Play, Shuffle, Previous/Next, repeat, seeking and an Up next list. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
+- **Play next** and **Add to queue** in each song's ⋯ menu. Queued songs play before the rest of the
+  list, even if you start a different song meanwhile. In Up next you can drag songs into another
+  order or remove them.
+- In the full player, swipe left or right to change song and pull down to close it.
+- Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
+  one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
 - Gets the next two songs ready ahead of time and, unless you turn it off, keeps each song on the
   phone after playing it. Songs on the phone play with no connection and no sign-in; Settings can
   download a whole playlist or clear the phone.

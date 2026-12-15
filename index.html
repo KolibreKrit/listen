@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f6f5fb" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#121218" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Listen">
@@ -21,6 +21,8 @@
   <link rel="modulepreload" href="js/drive.js">
   <link rel="modulepreload" href="js/sync.js">
   <link rel="modulepreload" href="js/player.js">
+  <link rel="modulepreload" href="js/queue.js">
+  <link rel="modulepreload" href="js/gestures.js">
   <link rel="modulepreload" href="js/log.js">
   <link rel="modulepreload" href="js/offline.js">
   <link rel="modulepreload" href="js/icons.js">
@@ -32,7 +34,15 @@
 </head>
 <body>
   <main>
-    <header class="head">
+    <header id="singerHead" class="head singer-head" hidden>
+      <button id="singerBack" class="icon" data-action="closeSinger" aria-label="Back to all songs"></button>
+      <span id="singerFace"></span>
+      <div class="head-copy">
+        <h1 id="singerName"></h1>
+        <p id="singerCount" class="subtitle"></p>
+      </div>
+    </header>
+    <header id="mainHead" class="head">
       <div class="head-copy">
         <h1>Listen</h1>
         <p id="subtitle" class="subtitle">Your music in Google Drive</p>
@@ -74,5 +84,7 @@
   </div>
 
   <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
+  <dialog id="menu" class="menu" aria-labelledby="menuTitle"></dialog>
+  <div id="toast" class="toast" role="status"></div>
 </body>
 </html>

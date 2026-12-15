@@ -8,6 +8,7 @@ import { createPlayer } from './player.js';
 import { createLog } from './log.js';
 import { offline } from './offline.js';
 import { icon } from './icons.js';
+import { swipePlayer, reorder } from './gestures.js';
 import { VERSION } from './version.js';
 import * as lib from './library.js';
 
@@ -43,6 +44,13 @@ const els = {
   barToggle: $('barToggle'),
   barNext: $('barNext'),
   sheet: $('sheet'),
+  mainHead: $('mainHead'),
+  singerHead: $('singerHead'),
+  singerFace: $('singerFace'),
+  singerName: $('singerName'),
+  singerCount: $('singerCount'),
+  menu: $('menu'),
+  toast: $('toast'),
 };
 
 const ui = {
@@ -55,6 +63,8 @@ const ui = {
   otherFolder: store.get('otherFolder', null), // { id, name, from }, where `from` is the setting it came from
   otherFiles: store.get('otherFiles', []),
   playlist: store.get('playlist', 'main'), // 'main' | 'other'
+  singer: history.state?.singer || null,   // the singer whose songs are showing, instead of a playlist
+  sorting: false,                          // a song in Up next is being dragged
   refreshing: false,
   refreshedAt: 0,
   error: null,
@@ -190,6 +200,13 @@ function build({ silent = false } = {}) {
 const inPlaylist = (key) => allTracks.filter((t) => t.other === (key === 'other'));
 const playlistName = (key) => (key === 'other' ? 'Other songs' : ui.folder?.name || 'Your folder');
 function showPlaylist() {
+  if (ui.singer) {
+    tracks = allTracks.filter((t) => t.people.some((p) => lib.sameSinger(p, ui.singer)));
+    tracksGen++;
+    if (tracks.length || !allTracks.length) return;
+    ui.singer = null; // their last song is gone
+    history.replaceState(null, '');
+  }
   const others = inPlaylist('other');
   tracks = ui.playlist === 'other' && others.length ? others : inPlaylist('main');
   tracksGen++;
@@ -317,6 +334,7 @@ function render() {
 
 let lastSubtitle = '', lastEmptyDisabled = null, lastRefreshing = null;
 function renderHead(view = visible()) {
+  renderSingerHead(view);
   const subtitle = tracks.length
     ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} ${tracks[0].other ? `from ${ui.otherFolder?.name || otherSongs}` : `in ${ui.folder?.name || 'your folder'}`}` +
       (view.favorites ? ` · ${view.favorites} ${view.favorites === 1 ? 'favorite' : 'favorites'}` : '') +
@@ -335,15 +353,31 @@ function renderHead(view = visible()) {
   }
 }
 
+let lastSingerSig = null;
+function renderSingerHead(view) {
+  const name = ui.singer;
+  const sig = name ? [name, tracks.length, view.favorites, view.plays, picGen].join('\0') : '';
+  if (sig === lastSingerSig) return;
+  lastSingerSig = sig;
+  els.singerHead.hidden = !name;
+  els.mainHead.hidden = !!name;
+  if (!name) return;
+  const voices = [...new Set(tracks.flatMap((t) => t.singers).filter((v) => lib.sameSinger(lib.singerName(v), name)))];
+  els.singerFace.innerHTML = faces({ singers: [voices.find((v) => picture(v)) || voices[0] || name], title: name });
+  els.singerName.textContent = name;
+  els.singerCount.textContent = `${count(tracks.length, 'song')}${view.favorites ? ` · ${count(view.favorites, 'favorite')}` : ''}${view.plays ? ` · ${count(view.plays, 'play')}` : ''}`;
+}
+const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 let lastPlaylistsSig = null;
 function renderPlaylists() {
   const keys = ['main', 'other'];
   const counts = { main: 0, other: 0 };
   for (const t of allTracks) counts[t.other ? 'other' : 'main']++;
-  const sig = keys.map((k) => `${playlistName(k)}\0${counts[k]}`).join('\n');
+  const sig = (ui.singer ? 'singer\n' : '') + keys.map((k) => `${playlistName(k)}\0${counts[k]}`).join('\n');
   if (sig !== lastPlaylistsSig) {
     lastPlaylistsSig = sig;
-    els.playlists.hidden = !counts.other;
+    els.playlists.hidden = !counts.other || !!ui.singer;
     els.playlists.innerHTML = keys.map((k) => `<button data-action="playlist" data-key="${k}"><span class="name">${esc(playlistName(k))}</span><span class="count">${counts[k]}</span></button>`).join('');
   }
   const shown = tracks[0]?.other ? 'other' : 'main';
@@ -425,6 +459,7 @@ function rowHtml(t, index, current, playing, loading, fav, kept) {
     </button>
     ${kept ? `<span class="kept" title="On this phone">${icon.onPhone}</span>` : ''}
     <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
+    <button class="icon more" data-action="more" data-id="${t.id}" aria-haspopup="dialog" aria-label="More for ${esc(t.title)}">${icon.more}</button>
   </li>`;
 }
 
@@ -432,7 +467,7 @@ function indexRow(li, t, index, current, playing, loading, fav, kept) {
   const mainBtn = li.firstElementChild;
   const leadEl = mainBtn.firstElementChild;
   const facesEl = leadEl.nextElementSibling;
-  const starBtn = li.lastElementChild;
+  const starBtn = li.lastElementChild.previousElementSibling;
   const keptEl = mainBtn.nextElementSibling === starBtn ? null : mainBtn.nextElementSibling;
   const row = { li, t, mainBtn, leadEl, facesEl, keptEl, starBtn, index, current, playing, loading, fav, kept, picVer: picGen };
   rowPool.set(t.id, row);
@@ -691,6 +726,7 @@ function mountPlayerSheet(sheet) {
   sheetKind = 'player';
   settingsEls = null;
   sheet.innerHTML = `<div class="sheet-body player-sheet">
+    <div class="grabber" aria-hidden="true"></div>
     <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button><span class="eyebrow"></span><span class="spacer"></span></div>
     <div class="now"><span class="faces large" aria-hidden="true"></span>
       <div class="now-copy"><h2></h2><p class="now-artist"></p><p class="status" hidden></p><p class="fine"></p></div>
@@ -738,6 +774,20 @@ function mountPlayerSheet(sheet) {
   lastAtText = ''; lastDurText = ''; lastMax = -1;
 }
 
+// The song's singers, each a button that opens all their songs.
+function artistHtml(t) {
+  if (!t.singers.length) return esc(t.byline);
+  return t.singers.map((s) => `<button class="link" data-action="singer" data-singer="${esc(lib.singerName(s))}" aria-label="All songs by ${esc(lib.singerName(s))}">${esc(s)}</button>`).join(' &amp; ');
+}
+
+function upNextRow(u, queued) {
+  const ready = player.ready(u.id) || ui.offline.has(u.id);
+  return `<li data-id="${u.id}"><button class="up-main" data-action="jump" data-id="${u.id}" aria-label="Play ${esc(u.title)} now">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${queued ? '<span class="queued">Queued</span>' : ''}<span class="artist">${esc(u.byline)}</span></span></span>${ready ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button>
+    <button class="icon" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from Up next">${icon.close}</button>
+    <button class="icon grip" aria-label="Move ${esc(u.title)}: drag, or use the up and down arrow keys">${icon.grip}</button></li>`;
+}
+
+const UP_NEXT_SHOWN = 100;
 function renderPlayerSheet(sheet) {
   const t = player.current();
   if (!t) { ui.sheet = null; renderSheet(); return; }
@@ -755,7 +805,7 @@ function renderPlayerSheet(sheet) {
   if (last.facesKey !== facesKey) { p.nowFaces.innerHTML = faceItems(t); last.facesKey = facesKey; }
 
   if (last.trackId !== t.id || last.title !== t.title) { p.title.textContent = t.title; last.title = t.title; }
-  if (last.trackId !== t.id || last.artist !== t.byline) { p.artist.textContent = t.byline; last.artist = t.byline; }
+  if (last.trackId !== t.id || last.artist !== t.byline) { p.artist.innerHTML = artistHtml(t); last.artist = t.byline; }
 
   const statusKey = t.status ? `${t.status.tone}\0${t.status.label}\0${t.status.detail || ''}` : '';
   if (last.statusKey !== statusKey) {
@@ -807,16 +857,18 @@ function renderPlayerSheet(sheet) {
     last.repeat = s.repeat;
   }
 
-  const upNext = player.upNext(25);
-  const upNextKey = `${s.repeat}|${picGen}|${upNext.map((u) => `${u.id}:${player.ready(u.id) || ui.offline.has(u.id) ? 1 : 0}`).join(',')}`;
+  last.trackId = t.id;
+  if (ui.sorting) return; // the list under the finger stays as it is until the drop
+  const upNext = player.upNext(UP_NEXT_SHOWN);
+  const queued = player.queuedCount();
+  const more = player.upNextCount() - upNext.length;
+  const upNextKey = `${s.repeat}|${picGen}|${queued}|${more}|${upNext.map((u) => `${u.id}:${player.ready(u.id) || ui.offline.has(u.id) ? 1 : 0}`).join(',')}`;
   if (last.upNextKey !== upNextKey) {
     last.upNextKey = upNextKey;
     p.upNextWrap.innerHTML = upNext.length
-      ? `<ol class="up-next">${upNext.map((u) => `<li><button data-action="jump" data-id="${u.id}">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${esc(u.byline)}</span></span>${player.ready(u.id) || ui.offline.has(u.id) ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button></li>`).join('')}</ol>`
+      ? `<ol class="up-next">${upNext.map((u, i) => upNextRow(u, i < queued)).join('')}</ol>${more > 0 ? `<p class="fine">And ${count(more, 'more song')}.</p>` : ''}`
       : `<p class="fine">${s.repeat === 'all' ? 'The list starts again after this song.' : 'This is the last song.'}</p>`;
   }
-
-  last.trackId = t.id;
 }
 
 function mountSettings(sheet) {
@@ -921,9 +973,79 @@ function renderSettings(sheet) {
   if (last.logText !== logText) { s.logPre.textContent = logText; last.logText = logText; }
 }
 
+// ---------- Song menu, messages and singers ----------
+let toastTimer = null;
+function toast(text) {
+  els.toast.textContent = text;
+  els.toast.classList.add('shown');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove('shown'), 2600);
+}
+
+function openMenu(t) {
+  const item = (action, svg, label, extra = '') => `<button data-action="${action}" data-id="${t.id}" ${extra}>${svg}<span>${esc(label)}</span></button>`;
+  const songsBy = (name) => allTracks.filter((x) => x.people.some((p) => lib.sameSinger(p, name))).length;
+  const people = t.people.filter((name) => !ui.singer || !lib.sameSinger(name, ui.singer));
+  els.menu.innerHTML = `<div class="menu-head">${faces(t)}<span class="copy"><span id="menuTitle" class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span></span></span></div>
+    ${item('playNext', icon.playNext, 'Play next')}
+    ${item('addToQueue', icon.queueAdd, 'Add to queue')}
+    ${people.map((name) => item('singer', icon.singer, `All songs by ${name} (${songsBy(name)})`, `data-singer="${esc(name)}"`)).join('')}
+    <button class="menu-cancel" data-action="closeMenu">Cancel</button>`;
+  els.menu.showModal();
+}
+
+function enqueue(id, next) {
+  els.menu.close();
+  const t = byId(id);
+  if (!t) return;
+  if (!player.current()) { withDrive(t, () => player.playList([t.id], t.id, { shuffle: false })); return; } // nothing to come after: play it
+  const added = player.enqueue(t.id, next);
+  if (added) log(`Queued “${t.title}”${next ? ' to play next' : ''}`);
+  toast(!added ? `“${t.title}” is playing now` : next ? `“${t.title}” plays next` : `“${t.title}” added to the queue`);
+}
+
+// A singer's songs are a step in the browser's history, so the phone's back gesture leaves them.
+let beforeSinger = null; // the search, filter and place in the list to go back to
+function showSinger(name) {
+  const leaving = ui.singer && !name;
+  ui.singer = name;
+  const back = leaving ? beforeSinger : null;
+  ui.search = els.search.value = back?.search || '';
+  ui.filter = back?.filter || 'all';
+  showPlaylist();
+  render();
+  const top = back?.top || 0;
+  scrollTo(0, top);
+  requestAnimationFrame(() => scrollTo(0, top)); // after the browser restores its own idea of the place
+}
+window.addEventListener('popstate', () => {
+  els.menu.close();
+  const name = history.state?.singer || null;
+  if (name !== ui.singer) showSinger(name);
+});
+
 // ---------- Actions ----------
 const byId = (id) => trackById.get(id);
 const actions = {
+  more(el) { const t = byId(el.dataset.id); if (t) openMenu(t); },
+  closeMenu() { els.menu.close(); },
+  playNext(el) { enqueue(el.dataset.id, true); },
+  addToQueue(el) { enqueue(el.dataset.id, false); },
+  dequeue(el) {
+    const t = byId(el.dataset.id);
+    player.dequeue(el.dataset.id);
+    if (t) toast(`“${t.title}” removed from Up next`);
+  },
+  singer(el) {
+    const name = el.dataset.singer;
+    els.menu.close();
+    if (ui.sheet) { ui.sheet = null; renderSheet(); }
+    if (ui.singer && lib.sameSinger(ui.singer, name)) return;
+    if (ui.singer) history.replaceState({ singer: name }, '');
+    else { beforeSinger = { search: ui.search, filter: ui.filter, top: scrollY }; history.pushState({ singer: name }, ''); }
+    showSinger(name);
+  },
+  closeSinger() { history.back(); },
   playlist(el) {
     ui.playlist = el.dataset.key;
     store.set('playlist', ui.playlist);
@@ -1017,6 +1139,19 @@ async function downloadAll(key) {
   render();
 }
 
+swipePlayer(els.sheet, {
+  active: () => ui.sheet === 'player',
+  next: () => withDrive(player.peek(1), () => player.next('swipe')),
+  previous: () => withDrive(player.peek(-1), () => player.previous('swipe', { skip: true })),
+  close: () => { if (ui.sheet === 'player') actions.closeSheet(); },
+});
+reorder(els.sheet, {
+  start: () => { ui.sorting = true; },
+  end: () => { ui.sorting = false; renderSheet(); },
+  move: (id, anchor) => player.moveAfter(id, anchor),
+});
+els.menu.addEventListener('click', (event) => { if (event.target === els.menu) els.menu.close(); }); // a tap outside it
+
 document.addEventListener('click', (event) => {
   const el = event.target.closest('[data-action]');
   if (!el || el.tagName === 'INPUT') return;
@@ -1055,10 +1190,12 @@ els.sort.addEventListener('change', (e) => { ui.sort = e.target.value; store.set
 els.playAll.innerHTML = `${icon.play}<span>Play</span>`;
 els.shuffleAll.innerHTML = `${icon.shuffle}<span>Shuffle</span>`;
 els.settingsBtn.innerHTML = icon.settings;
+$('singerBack').innerHTML = icon.back;
 els.refresh.innerHTML = icon.refresh;
 els.barNext.innerHTML = icon.next;
 document.querySelector('.search-icon').innerHTML = icon.search;
 document.addEventListener('keydown', (e) => {
+  if (els.menu.open) return; // it closes itself
   if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; renderSheet(); }
   if (e.key === ' ' && e.target === document.body) { e.preventDefault(); actions.toggle(); }
 });

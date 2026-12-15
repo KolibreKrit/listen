@@ -28,13 +28,25 @@ export function withoutSpareWavs(files) {
   return files.filter((f) => !isWav(f) || !smaller.has(stem(f)));
 }
 
+// The person behind a voice's name, so one singer's voices and versions count as one singer:
+// "Kasane Teto AI 2" → "Kasane Teto", "HATSUNE_MIKU_V6_SOFT" → "Hatsune Miku".
+export function singerName(voice) {
+  const base = voice.replace(/_V\d+[A-Z]*(_.*)?$/i, '').replace(/\s+AI(\s+\d+)?$/i, '').trim() || voice;
+  if (!base.includes('_')) return base;
+  const words = base.split('_').filter(Boolean);
+  return (base === base.toUpperCase() ? words.map((w) => w[0] + w.slice(1).toLowerCase()) : words).join(' ');
+}
+export const sameSinger = (a, b) => fold(a) === fold(b);
+const featured = (title) => /[([](?:feat|ft)\.?\s+([^)\]]+)[)\]]/i.exec(title)?.[1].split(/\s*(?:&|,)\s*/).filter(Boolean) || [];
+
 // One song as the page shows it. `extra` is the optional per-file entry of the extras file.
 // `name` identifies the song in favorites and plays: the file name in the main folder, and the
 // whole path for other songs, so two files with the same name in different folders stay apart.
 export function makeTrack(file, extra) {
   const parsed = parseName(file.name);
   const title = extra?.title || parsed.title;
-  const artist = extra?.singers?.join(' & ') || parsed.artist;
+  const singers = extra?.singers || (parsed.artist ? parsed.artist.split(/\s+&\s+/) : featured(title));
+  const artist = singers.join(' & ');
   const song = extra?.song_title || null;
   const name = file.path || file.name;
   const byline = artist || parsed.recorded || file.folder || 'Unknown artist';
@@ -46,7 +58,8 @@ export function makeTrack(file, extra) {
     byline, // what to show under the title
     folder: file.folder || null,
     other: !!file.path,
-    singers: extra?.singers || (parsed.artist ? parsed.artist.split(/\s+&\s+/) : []),
+    singers,
+    people: singers.map(singerName).filter((p, i, all) => all.findIndex((x) => sameSinger(x, p)) === i),
     bytes: Number(file.size) || 0,
     modified: file.modifiedTime,
     song,
