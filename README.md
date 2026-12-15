@@ -104,5 +104,8 @@ folder to "Listen app data". The player reads them if they're there:
 
 The page is plain HTML, CSS and JavaScript modules with no build step. Open
 `index.html?demo` from any local web server (`python3 -m http.server`) to try changes without
-Google. When you publish a change, raise the number in `js/version.js`: open pages compare it
-with the live copy and offer a Reload.
+Google. Repeat visits start straight from a versioned offline copy of the page files, so slow or
+flaky connections don't block opening the list. When you publish a change, raise the number in
+`js/version.js`: open pages download the full new copy into a separate cache before offering a
+Reload, so a release never runs mixed old and new files. If you add or rename a page file, update
+the file list in `sw.js` (and the `modulepreload` links in `index.html`).
