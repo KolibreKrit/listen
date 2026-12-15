@@ -12,11 +12,14 @@ few made-up songs and keeps nothing.
 - Lists the MP3s in one Drive folder, with search, sorting (recently saved, title, singer, most
   and recently played) and filters (favorites, songs on this phone, and any statuses a companion
   tool supplies).
+- Optionally, a second playlist, **Other songs**: everything else in a bigger folder and the
+  folders inside it. New folders show up by themselves. If a folder has the same song as a WAV and
+  as a smaller file, the smaller one is listed.
 - Play, Shuffle, Previous/Next, repeat, seeking and an Up next list. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
 - Gets the next two songs ready ahead of time and, unless you turn it off, keeps each song on the
   phone after playing it. Songs on the phone play with no connection and no sign-in; Settings can
-  download the whole folder or clear it.
+  download a whole playlist or clear the phone.
 - Stars and play counts, saved to a private folder in your Drive ("Listen app data"). A play
   counts after 30 seconds or half the song, whichever comes first.
 - Add it to your Home Screen (Share → Add to Home Screen) to open it like an app.
@@ -46,9 +49,10 @@ read by you. Setting one up takes about 10 minutes.
    origins**, add `https://<your-username>.github.io` (exactly that: no path, no trailing slash).
    You need no redirect URIs.
 8. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) into `config.js`, set
-   `folder` there to the name or link of your music folder (or remove the line to be asked), and
-   push. If you change `config.js` later, also raise the number in `js/version.js`: phones that
-   have opened the page keep their saved copy until that number goes up.
+   `folder` there to the name or link of your music folder (or remove the line to be asked), set
+   or remove `otherSongs` (the bigger folder for the second playlist), and push. If you change
+   `config.js` later, also raise the number in `js/version.js`: phones that have opened the page
+   keep their saved copy until that number goes up.
 
 The first time you sign in, Google warns that it hasn't verified the app. That's expected for an
 app in Testing that only you use: choose **Continue**.
@@ -94,7 +98,8 @@ folder to "Listen app data". The player reads them if they're there:
 }
 ```
 
-- `tracks` is keyed by file name. Every field is optional.
+- `tracks` is keyed by file name, or for the Other songs playlist by path, such as
+  `Music/Sketches/Loose Thread.mp3`. Events name songs the same way. Every field is optional.
 - `favorite`, `plays` and `last_played` are the baseline. `merged` says, per device, the last
   event number already folded into that baseline, so the player counts only newer events.
 - `status` adds a dot and a filter chip. Its `tone` is `current`, `bounce`, `unknown` or

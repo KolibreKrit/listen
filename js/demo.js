@@ -10,6 +10,12 @@ const files = names.map((name, i) => ({
   modifiedTime: new Date(Date.UTC(2026, 11, 14 - i, 12)).toISOString(),
 }));
 
+const others = [['Sketches', 'Loose Thread.mp3'], ['Sketches', 'Tidewater - 2_23_25, 11.52 AM.wav'], ['Demo music', 'Juniper - Porch Song.mp3']]
+  .map(([folder, name], i) => ({
+    id: `demo${names.length + i + 1}`, name, folder, path: folder === 'Demo music' ? `${folder}/${name}` : `Demo music/${folder}/${name}`,
+    size: String(1_500_000 + i * 90_000), mimeType: 'audio/mpeg', modifiedTime: new Date(Date.UTC(2026, 10, 14 - i, 12)).toISOString(),
+  }));
+
 // A few seconds of a soft chord as a WAV file.
 function tone(seed, seconds = 6) {
   const rate = 22050, n = rate * seconds, data = new DataView(new ArrayBuffer(44 + n * 2));
@@ -53,6 +59,7 @@ export function createDemoDrive() {
     about: async () => ({ emailAddress: 'demo@example.com', displayName: 'Demo' }),
     findFolder: async (text) => ({ id: 'demo-folder', name: text.trim() || 'Demo songs' }),
     listAudio: async () => { await wait(200); return files; },
+    listTree: async () => { await wait(200); return others; },
     download: async (id, signal) => {
       await new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }

@@ -111,6 +111,14 @@ input[type="search"], input[name="folder"], select {
 }
 input::placeholder { color: var(--muted); }
 
+/* ---------- Playlist switch ---------- */
+.playlists { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; padding: 4px; margin-bottom: 14px; border-radius: 16px; background: var(--faint); }
+.playlists button { min-height: 44px; padding: 0 10px; gap: 6px; border-radius: 12px; background: transparent; color: var(--muted); font-size: 15px; }
+.playlists .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.playlists .count { font-weight: 500; opacity: 0.7; font-variant-numeric: tabular-nums; }
+.playlists button[aria-pressed="true"] { background: var(--raised); color: var(--text); box-shadow: 0 1px 3px rgb(20 16 60 / 0.14); }
+@media (prefers-color-scheme: dark) { .playlists button[aria-pressed="true"] { background: #454556; } }
+
 /* ---------- Play / Shuffle, search, chips ---------- */
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
 .actions button { min-height: 48px; }

@@ -109,6 +109,36 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   const listAudio = (folderId) =>
     list(`${quote(folderId)} in parents and mimeType contains 'audio/' and trashed=false`, 'id,name,size,modifiedTime,mimeType');
 
+  // Every song in a folder and the folders inside it, except those directly in `skipId`. Each has
+  // the `folder` it is in and its `path` from the top folder. Asks once per level of folders.
+  async function listTree(top, skipId) {
+    const paths = new Map([[top.id, top.name]]);
+    const names = new Map([[top.id, top.name]]);
+    const songs = [];
+    let level = [top.id];
+    while (level.length) {
+      const groups = [];
+      for (let i = 0; i < level.length; i += 40) groups.push(level.slice(i, i + 40));
+      const found = (await Promise.all(groups.map((ids) =>
+        list(`(${ids.map((id) => `${quote(id)} in parents`).join(' or ')}) and (mimeType='${FOLDER}' or mimeType contains 'audio/') and trashed=false`,
+          'id,name,size,modifiedTime,mimeType,parents')))).flat();
+      level = [];
+      for (const { parents, ...f } of found) {
+        const parent = parents?.find((id) => paths.has(id));
+        if (!parent) continue;
+        const path = `${paths.get(parent)}/${f.name}`;
+        if (f.mimeType !== FOLDER) {
+          if (parent !== skipId) songs.push({ ...f, path, folder: names.get(parent) });
+        } else if (!paths.has(f.id)) {
+          paths.set(f.id, path);
+          names.set(f.id, f.name);
+          level.push(f.id);
+        }
+      }
+    }
+    return songs;
+  }
+
   async function download(id, signal) {
     const r = await call(`${API}/files/${id}?alt=media`, { signal });
     return r.blob();
@@ -162,7 +192,7 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   }
 
   return {
-    init, signIn, signOut, authed, about, findFolder, listAudio, download, appFiles, children, readJson, writeFile,
+    init, signIn, signOut, authed, about, findFolder, listAudio, listTree, download, appFiles, children, readJson, writeFile,
     expiresAt: () => token?.expiresAt || 0,
     ready: () => !!client,
     configured: !!clientId,

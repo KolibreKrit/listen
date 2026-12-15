@@ -24,6 +24,7 @@ const time = (t) => timeFmt.format(t);
 
 const els = {
   subtitle: $('subtitle'),
+  playlists: $('playlists'),
   playAll: $('playAll'),
   shuffleAll: $('shuffleAll'),
   refresh: $('refresh'),
@@ -51,6 +52,9 @@ const ui = {
   sheet: null,                       // 'player' | 'settings' | null
   folder: store.get('folder', null), // { id, name }
   files: store.get('files', []),
+  otherFolder: store.get('otherFolder', null), // { id, name, from }, where `from` is the setting it came from
+  otherFiles: store.get('otherFiles', []),
+  playlist: store.get('playlist', 'main'), // 'main' | 'other'
   refreshing: false,
   refreshedAt: 0,
   error: null,
@@ -60,7 +64,9 @@ const ui = {
   update: false,
   seeking: false,
 };
-let tracks = [];
+const otherSongs = demo ? 'Demo music' : config.otherSongs;
+let allTracks = [];  // every song, so the queue can keep playing one playlist while the other shows
+let tracks = [];     // the songs of the playlist on screen
 let trackById = new Map();
 let tracksGen = 0;
 let offlineGen = 0;
@@ -75,7 +81,7 @@ function onAuth(kind) {
   if (kind === 'signed-in') {
     log(`Signed in to Google; good until ${time(drive.expiresAt())}`);
     ui.error = null;
-    if (!ui.refreshedAt || !tracks.length) refresh(); else { sync.push(); diag.save(); }
+    if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); }
   }
   if (kind === 'expired') log('Google sign-in ran out (Drive said 401)');
   render();
@@ -171,13 +177,43 @@ function withDrive(track, action) {
 // ---------- Library ----------
 function build({ silent = false } = {}) {
   const extras = sync.extras()?.tracks || {};
-  tracks = ui.files.map((f) => lib.makeTrack(f, extras[f.name]));
-  trackById = new Map(tracks.map((t) => [t.id, t]));
-  tracksGen++;
+  const mainIds = new Set(ui.files.map((f) => f.id)); // right after a folder change, the old list can still hold some
+  allTracks = [...ui.files, ...(otherSongs ? ui.otherFiles.filter((f) => !mainIds.has(f.id)) : [])].map((f) => lib.makeTrack(f, extras[f.path || f.name]));
+  trackById = new Map(allTracks.map((t) => [t.id, t]));
+  showPlaylist();
   rowPool.clear();
   renderedIds = null; // the rows on screen are out of date, even if the new list is empty
   prevCurrentId = null;
-  player.setTracks(tracks, { silent });
+  player.setTracks(allTracks, { silent });
+}
+
+const inPlaylist = (key) => allTracks.filter((t) => t.other === (key === 'other'));
+const playlistName = (key) => (key === 'other' ? 'Other songs' : ui.folder?.name || 'Your folder');
+function showPlaylist() {
+  const others = inPlaylist('other');
+  tracks = ui.playlist === 'other' && others.length ? others : inPlaylist('main');
+  tracksGen++;
+}
+
+// Everything in the "other songs" folder that isn't in the main one. A problem here leaves the
+// main playlist and the songs already known alone.
+async function loadOthers() {
+  if (!otherSongs) return;
+  try {
+    if (ui.otherFolder?.from !== otherSongs) {
+      ui.otherFolder = { ...(await drive.findFolder(otherSongs)), from: otherSongs };
+      store.set('otherFolder', ui.otherFolder);
+    }
+    const files = lib.withoutSpareWavs(await drive.listTree(ui.otherFolder, ui.folder.id));
+    ui.otherFiles = files.map(({ id, name, size, modifiedTime, mimeType, path, folder }) => ({ id, name, size, modifiedTime, mimeType, path, folder }));
+    store.set('otherFiles', ui.otherFiles);
+  } catch (error) {
+    if (error instanceof SignInNeeded) throw error;
+    ui.otherFolder = null; // look it up again next time
+    store.set('otherFolder', null);
+    ui.error = `Couldn't load your other songs: ${error.message}`;
+    log(ui.error);
+  }
 }
 
 async function refresh() {
@@ -191,14 +227,14 @@ async function refresh() {
       ui.folder = await drive.findFolder(first);
       store.set('folder', ui.folder);
     }
-    const [files] = await Promise.all([drive.listAudio(ui.folder.id), sync.pull().catch((error) => log(`Couldn't read the ${appFolderName} folder: ${error.message}`))]);
+    const [files] = await Promise.all([drive.listAudio(ui.folder.id), loadOthers(), sync.pull().catch((error) => log(`Couldn't read the ${appFolderName} folder: ${error.message}`))]);
     ui.files = files.map(({ id, name, size, modifiedTime, mimeType }) => ({ id, name, size, modifiedTime, mimeType }));
     store.set('files', ui.files);
     ui.refreshedAt = Date.now();
     build({ silent: true });
-    ui.offline = await offline.songs(tracks);
+    ui.offline = await offline.songs(allTracks);
     offlineGen++;
-    log(`Loaded ${tracks.length} songs from “${ui.folder.name}”`);
+    log(`Loaded ${ui.files.length} songs from “${ui.folder.name}”${ui.otherFiles.length && ui.otherFolder ? ` and ${ui.otherFiles.length} others from “${ui.otherFolder.name}”` : ''}`);
   } catch (error) {
     if (!(error instanceof SignInNeeded)) {
       ui.error = error.status === 404 ? `The folder “${ui.folder?.name}” is gone. Choose another in Settings.` : `Couldn't load your music: ${error.message}`;
@@ -272,6 +308,7 @@ function render() {
   const view = visible();
   renderHead(view);
   renderBanners();
+  renderPlaylists();
   renderList(view);
   renderBar();
   renderSheet();
@@ -281,7 +318,7 @@ function render() {
 let lastSubtitle = '', lastEmptyDisabled = null, lastRefreshing = null;
 function renderHead(view = visible()) {
   const subtitle = tracks.length
-    ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} in ${ui.folder?.name || 'your folder'}` +
+    ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} ${tracks[0].other ? `from ${ui.otherFolder?.name || otherSongs}` : `in ${ui.folder?.name || 'your folder'}`}` +
       (view.favorites ? ` · ${view.favorites} ${view.favorites === 1 ? 'favorite' : 'favorites'}` : '') +
       (view.plays ? ` · ${view.plays} ${view.plays === 1 ? 'play' : 'plays'}` : '')
     : ui.refreshing ? 'Reading your folder…' : 'Your music in Google Drive';
@@ -298,6 +335,24 @@ function renderHead(view = visible()) {
   }
 }
 
+let lastPlaylistsSig = null;
+function renderPlaylists() {
+  const keys = ['main', 'other'];
+  const counts = { main: 0, other: 0 };
+  for (const t of allTracks) counts[t.other ? 'other' : 'main']++;
+  const sig = keys.map((k) => `${playlistName(k)}\0${counts[k]}`).join('\n');
+  if (sig !== lastPlaylistsSig) {
+    lastPlaylistsSig = sig;
+    els.playlists.hidden = !counts.other;
+    els.playlists.innerHTML = keys.map((k) => `<button data-action="playlist" data-key="${k}"><span class="name">${esc(playlistName(k))}</span><span class="count">${counts[k]}</span></button>`).join('');
+  }
+  const shown = tracks[0]?.other ? 'other' : 'main';
+  for (const btn of els.playlists.children) {
+    const pressed = String(btn.dataset.key === shown);
+    if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+  }
+}
+
 function banner(tone, text, action = '', label = '') {
   return `<div class="banner" data-tone="${tone}"><span>${text}</span>${action ? `<button class="small" data-action="${action}">${label}</button>` : ''}</div>`;
 }
@@ -307,7 +362,7 @@ function renderBanners() {
   if (ui.update) out.push(banner('info', 'A newer version of Listen is ready.', 'reload', 'Reload'));
   if (!drive.configured) out.push(banner('warn', 'This copy has no Google client ID yet. The README says how to add one.'));
   else if (!drive.authed()) {
-    out.push(tracks.length
+    out.push(allTracks.length
       ? banner('info', ui.offline.size ? `Signed out of Google. The ${ui.offline.size} songs on this phone still play.` : 'Signed out of Google.', 'signIn', 'Sign in')
       : banner('info', 'Sign in with Google to load your music from Drive.', 'signIn', 'Sign in with Google'));
   }
@@ -364,9 +419,9 @@ function leadHtml(index, current, playing, loading) {
 
 function rowHtml(t, index, current, playing, loading, fav, kept) {
   return `<li class="track"${current ? ' data-current' : ''}>
-    <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.artist}`)}">
+    <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.byline}`)}">
       <span class="lead">${leadHtml(index, current, playing, loading)}</span>${faces(t)}
-      <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.artist || 'Unknown artist')}</span>${t.status ? `<span class="status" title="${esc(t.status.detail || '')}"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}</span>` : ''}</span></span>
+      <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span>${t.status ? `<span class="status" title="${esc(t.status.detail || '')}"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}</span>` : ''}</span></span>
     </button>
     ${kept ? `<span class="kept" title="On this phone">${icon.onPhone}</span>` : ''}
     <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
@@ -408,7 +463,7 @@ function patchRowPlayState(row, index, current, playing, loading) {
   const wasPlaying = row.current && row.playing;
   const isPlaying = current && playing;
   if (wasPlaying !== isPlaying) {
-    row.mainBtn.setAttribute('aria-label', isPlaying ? `Pause ${row.t.title}` : `Play ${row.t.title} by ${row.t.artist}`);
+    row.mainBtn.setAttribute('aria-label', isPlaying ? `Pause ${row.t.title}` : `Play ${row.t.title} by ${row.t.byline}`);
   }
   row.index = index;
   row.current = current;
@@ -571,7 +626,7 @@ function renderBar() {
   }
   if (!t) return;
   const p = player.state.problem;
-  const meta = p ? p.message : player.state.loading ? 'Loading…' : t.artist;
+  const meta = p ? p.message : player.state.loading ? 'Loading…' : t.byline;
   const isProblem = !!p;
   if (t.title !== lastBar.title) { els.barTitle.textContent = t.title; lastBar.title = t.title; }
   if (meta !== lastBar.meta) { els.barMeta.textContent = meta; lastBar.meta = meta; }
@@ -693,14 +748,14 @@ function renderPlayerSheet(sheet) {
   const heard = sync.heard().get(t.name);
   const fav = !!heard?.favorite;
 
-  const eyebrow = ui.folder?.name || 'Now playing';
+  const eyebrow = t.folder || ui.folder?.name || 'Now playing';
   if (last.eyebrow !== eyebrow) { p.eyebrow.textContent = eyebrow; last.eyebrow = eyebrow; }
 
   const facesKey = `${t.id}:${picGen}`;
   if (last.facesKey !== facesKey) { p.nowFaces.innerHTML = faceItems(t); last.facesKey = facesKey; }
 
   if (last.trackId !== t.id || last.title !== t.title) { p.title.textContent = t.title; last.title = t.title; }
-  if (last.trackId !== t.id || last.artist !== t.artist) { p.artist.textContent = t.artist; last.artist = t.artist; }
+  if (last.trackId !== t.id || last.artist !== t.byline) { p.artist.textContent = t.byline; last.artist = t.byline; }
 
   const statusKey = t.status ? `${t.status.tone}\0${t.status.label}\0${t.status.detail || ''}` : '';
   if (last.statusKey !== statusKey) {
@@ -757,7 +812,7 @@ function renderPlayerSheet(sheet) {
   if (last.upNextKey !== upNextKey) {
     last.upNextKey = upNextKey;
     p.upNextWrap.innerHTML = upNext.length
-      ? `<ol class="up-next">${upNext.map((u) => `<li><button data-action="jump" data-id="${u.id}">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${esc(u.artist)}</span></span>${player.ready(u.id) || ui.offline.has(u.id) ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button></li>`).join('')}</ol>`
+      ? `<ol class="up-next">${upNext.map((u) => `<li><button data-action="jump" data-id="${u.id}">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${esc(u.byline)}</span></span>${player.ready(u.id) || ui.offline.has(u.id) ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button></li>`).join('')}</ol>`
       : `<p class="fine">${s.repeat === 'all' ? 'The list starts again after this song.' : 'This is the last song.'}</p>`;
   }
 
@@ -830,7 +885,7 @@ function renderSettings(sheet) {
     last.authed = authed;
   }
 
-  const folderHtml = `${ui.folder ? `Playing <strong>${esc(ui.folder.name)}</strong>.` : 'No folder chosen yet.'} Any Google Drive folder of MP3s works.`;
+  const folderHtml = `${ui.folder ? `Playing <strong>${esc(ui.folder.name)}</strong>.` : 'No folder chosen yet.'}${ui.otherFiles.length && ui.otherFolder && otherSongs ? ` Other songs are everything else in <strong>${esc(ui.otherFolder.name)}</strong> and the folders inside it.` : ''} Any Google Drive folder of MP3s works.`;
   if (last.folderHtml !== folderHtml) { s.folder.innerHTML = folderHtml; last.folderHtml = folderHtml; }
 
   s.keepCheck.checked = ui.keep;
@@ -840,18 +895,22 @@ function renderSettings(sheet) {
     last.offKey = offKey;
     renderUsage();
     let keptCount = 0, keptBytes = 0, allBytes = 0;
-    for (const t of tracks) {
+    const missing = { main: 0, other: 0 };
+    for (const t of allTracks) {
       allBytes += t.bytes;
       if (ui.offline.has(t.id)) { keptCount++; keptBytes += t.bytes; }
+      else missing[t.other ? 'other' : 'main'] += t.bytes || 1;
     }
     last.keptCount = keptCount;
-    s.offline.textContent = `${keptCount} of ${tracks.length} songs on this phone (${lib.megabytes(keptBytes)} of ${lib.megabytes(allBytes)}). Songs on this phone play with no connection and no sign-in.`;
+    last.missing = missing;
+    s.offline.textContent = `${keptCount} of ${allTracks.length} songs on this phone (${lib.megabytes(keptBytes)} of ${lib.megabytes(allBytes)}). Songs on this phone play with no connection and no sign-in.`;
   }
 
   const d = ui.downloading;
   const dlHtml = d
     ? `<span>Downloading ${d.done} of ${d.total}…</span><button data-action="stopDownload">Stop</button>`
-    : `<button data-action="downloadAll" ${last.keptCount === tracks.length ? 'disabled' : ''}>Download all</button><button data-action="forgetAll" ${last.keptCount ? '' : 'disabled'}>Remove all from this phone</button>`;
+    : `${(allTracks.some((t) => t.other) ? ['main', 'other'] : ['main']).map((k) =>
+      `<button data-action="downloadAll" data-key="${k}" ${last.missing[k] ? '' : 'disabled'}>Download ${esc(playlistName(k))}${last.missing[k] > 1 ? ` (${lib.megabytes(last.missing[k])})` : ''}</button>`).join('')}<button data-action="forgetAll" ${last.keptCount ? '' : 'disabled'}>Remove all from this phone</button>`;
   if (last.dlHtml !== dlHtml) { s.offlineRow.innerHTML = dlHtml; last.dlHtml = dlHtml; }
 
   const extras = sync.extras();
@@ -865,6 +924,13 @@ function renderSettings(sheet) {
 // ---------- Actions ----------
 const byId = (id) => trackById.get(id);
 const actions = {
+  playlist(el) {
+    ui.playlist = el.dataset.key;
+    store.set('playlist', ui.playlist);
+    ui.filter = 'all'; // the other playlist may not have the chosen filter
+    showPlaylist();
+    render();
+  },
   play(el) {
     const t = byId(el.dataset.id);
     if (!t) return;
@@ -911,19 +977,19 @@ const actions = {
   async forgetAll() {
     const keep = new Set([player.current()?.id].filter(Boolean));
     await offline.forgetSongs(keep);
-    ui.offline = await offline.songs(tracks);
+    ui.offline = await offline.songs(allTracks);
     offlineGen++;
     log('Removed songs from this phone');
     render();
   },
-  downloadAll() { withDrive(null, () => downloadAll()); },
+  downloadAll(el) { const key = el.dataset.key; withDrive(null, () => downloadAll(key)); },
   stopDownload() { ui.downloading?.stop(); },
   saveLog() { withDrive(null, () => diag.save().then(() => { ui.error = null; log('Saved the log to Drive'); })); },
   copyLog() { navigator.clipboard?.writeText(diag.text()).then(() => log('Copied the log')); },
 };
 
-async function downloadAll() {
-  const missing = tracks.filter((t) => !ui.offline.has(t.id));
+async function downloadAll(key) {
+  const missing = inPlaylist(key).filter((t) => !ui.offline.has(t.id));
   let stopped = false;
   let controller = null;
   ui.downloading = { done: 0, total: missing.length, stop: () => { stopped = true; controller?.abort(); } };
@@ -938,7 +1004,7 @@ async function downloadAll() {
       offlineGen++;
     } catch (error) {
       if (error.name === 'AbortError') break;
-      ui.error = error instanceof SignInNeeded ? 'Sign-in ran out during the download. Sign in and choose Download all again.' : `Stopped downloading at “${t.title}”: ${error.message}`;
+      ui.error = error instanceof SignInNeeded ? 'Sign-in ran out during the download. Sign in and choose Download again.' : `Stopped downloading at “${t.title}”: ${error.message}`;
       break;
     } finally {
       controller = null;
@@ -1065,7 +1131,7 @@ if ('serviceWorker' in navigator && !demo) navigator.serviceWorker.register('sw.
 log(`Opened Listen version ${VERSION}${navigator.standalone ? ' from the Home Screen' : ''}`);
 wasAuthed = drive.authed();
 build({ silent: true });
-offline.songs(tracks).then((ids) => {
+offline.songs(allTracks).then((ids) => {
   ui.offline = ids;
   offlineGen++;
   render();

@@ -174,7 +174,7 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
   function session(track) {
     const ms = navigator.mediaSession;
     if (!ms) return;
-    ms.metadata = new MediaMetadata({ title: track.title, artist: track.artist, album: track.song || '', artwork: artwork(track) });
+    ms.metadata = new MediaMetadata({ title: track.title, artist: track.byline, album: track.song || '', artwork: artwork(track) });
     // iOS shows ±10 s buttons instead of Previous/Next unless the seek actions are cleared.
     const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
     set('seekbackward', null);

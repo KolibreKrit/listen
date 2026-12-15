@@ -6,30 +6,52 @@ const exactCompare = new Intl.Collator().compare;
 const isoDesc = (a, b) => (b < a ? -1 : b > a ? 1 : 0);
 const EMPTY_HEARD = Object.freeze({ plays: 0, lastPlayed: '' });
 
-// "Singer & Singer - Title.mp3" → { artist, title }. A file without " - " is all title.
+// A recording app's date at the end of a name, such as "2_23_25, 11.52 AM".
+const STAMP = /^(\d{1,2})_(\d{1,2})_(\d{2,4}), (\d{1,2})\.(\d{2})\s*([AP]M)$/i;
+
+// "Singer & Singer - Title.mp3" → { artist, title }. A file without " - " is all title, and
+// "Title - 2_23_25, 11.52 AM.wav" is a title and when it was recorded.
 export function parseName(name) {
   const base = name.replace(/\.[^./]+$/, '');
   const at = base.indexOf(' - ');
+  const stamp = at > 0 && STAMP.exec(base.slice(at + 3).trim());
+  if (stamp) return { artist: '', title: base.slice(0, at).trim(), recorded: `${stamp[1]}/${stamp[2]}/${stamp[3]}, ${stamp[4]}:${stamp[5]} ${stamp[6].toUpperCase()}` };
   return at > 0 ? { artist: base.slice(0, at).trim(), title: base.slice(at + 3).trim() } : { artist: '', title: base.trim() };
 }
 
+// The same song saved as both a WAV and something smaller in one folder is one song: keep the
+// smaller file, which starts sooner and takes less of the phone.
+export function withoutSpareWavs(files) {
+  const isWav = (f) => /\.wav$/i.test(f.name);
+  const stem = (f) => (f.path || f.name).replace(/\.[^./]+$/, '');
+  const smaller = new Set(files.filter((f) => !isWav(f)).map(stem));
+  return files.filter((f) => !isWav(f) || !smaller.has(stem(f)));
+}
+
 // One song as the page shows it. `extra` is the optional per-file entry of the extras file.
+// `name` identifies the song in favorites and plays: the file name in the main folder, and the
+// whole path for other songs, so two files with the same name in different folders stay apart.
 export function makeTrack(file, extra) {
   const parsed = parseName(file.name);
   const title = extra?.title || parsed.title;
   const artist = extra?.singers?.join(' & ') || parsed.artist;
   const song = extra?.song_title || null;
+  const name = file.path || file.name;
+  const byline = artist || parsed.recorded || file.folder || 'Unknown artist';
   return {
     id: file.id,
-    name: file.name,
+    name,
     title,
     artist,
+    byline, // what to show under the title
+    folder: file.folder || null,
+    other: !!file.path,
     singers: extra?.singers || (parsed.artist ? parsed.artist.split(/\s+&\s+/) : []),
     bytes: Number(file.size) || 0,
     modified: file.modifiedTime,
     song,
     status: extra?.status || null,
-    searchText: fold(`${title} ${artist} ${song || ''} ${file.name}`),
+    searchText: fold(`${title} ${byline} ${song || ''} ${name}`),
   };
 }
 
@@ -84,8 +106,8 @@ export function sort(tracks, how, heard) {
   const byTitle = (a, b) => baseCompare(a.title, b.title);
   const rules = {
     saved: (a, b) => isoDesc(a.modified || '', b.modified || '') || byTitle(a, b),
-    title: (a, b) => byTitle(a, b) || exactCompare(a.artist, b.artist),
-    singers: (a, b) => baseCompare(a.artist, b.artist) || byTitle(a, b),
+    title: (a, b) => byTitle(a, b) || exactCompare(a.byline, b.byline),
+    singers: (a, b) => baseCompare(a.byline, b.byline) || byTitle(a, b),
     plays: (a, b) => h(b).plays - h(a).plays || isoDesc(h(a).lastPlayed || '', h(b).lastPlayed || '') || byTitle(a, b),
     played: (a, b) => isoDesc(h(a).lastPlayed || '', h(b).lastPlayed || '') || byTitle(a, b),
   };
