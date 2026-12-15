@@ -21,59 +21,148 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     resumeAt: saved.time || 0,
   };
   const urls = new Map();            // id → object URL for nearby songs
-  let listened = 0, lastTime = 0, counted = false, attempt = 0;
+  const inflight = new Map();        // id → { promise, controller } for active downloads
+  let listened = 0, lastTime = 0, counted = false, attempt = 0, prefetchGen = 0;
 
   const current = () => state.tracks.get(state.order[state.index]) || null;
   const remember = () => store.set('player', { order: state.order, original: state.original, index: state.index,
     shuffle: state.shuffle, repeat: state.repeat, time: audio.currentTime || state.resumeAt || 0 });
-  const changed = () => { remember(); onChange(); };
+  const changed = (persist = true) => { if (persist) remember(); onChange(); };
 
-  // Object URLs for the current song and the next two; older ones are released.
-  async function url(track) {
-    if (urls.has(track.id)) return urls.get(track.id);
-    const blob = await source(track);
-    const made = URL.createObjectURL(blob);
-    urls.set(track.id, made);
-    const keep = new Set([-1, 0, 1, 2].map((d) => state.order[state.index + d]).filter(Boolean));
-    for (const [id, u] of urls) if (!keep.has(id)) { URL.revokeObjectURL(u); urls.delete(id); }
-    return made;
+  function nearbyIds(offsets = [-1, 0, 1, 2]) {
+    const n = state.order.length;
+    const ids = new Set();
+    if (!n) return ids;
+    for (const d of offsets) {
+      const id = state.order[((state.index + d) % n + n) % n];
+      if (id) ids.add(id);
+    }
+    return ids;
   }
 
-  function prefetch() {
-    for (const d of [1, 2]) {
-      const id = state.order[(state.index + d) % state.order.length];
-      const track = state.tracks.get(id);
-      if (track && !urls.has(id)) url(track).catch((error) => {
-        if (!(error instanceof SignInNeeded)) log(`Couldn't get “${track.title}” ready: ${error.message}`);
-      });
+  function pruneUrls() {
+    const keep = nearbyIds([-1, 0, 1, 2]);
+    for (const [id, u] of urls) {
+      if (!keep.has(id) && u !== audio.src) { URL.revokeObjectURL(u); urls.delete(id); }
     }
+  }
+
+  function abortExcept(keep) {
+    for (const [id, entry] of [...inflight]) {
+      if (!keep.has(id)) {
+        inflight.delete(id);
+        entry.controller.abort();
+      }
+    }
+  }
+
+  // Object URLs for the current song and the next two; deduplicates in-flight downloads and releases older URLs.
+  function url(track) {
+    if (urls.has(track.id)) return Promise.resolve(urls.get(track.id));
+    if (inflight.has(track.id)) return inflight.get(track.id).promise;
+    const controller = new AbortController();
+    const entry = { controller, promise: null };
+    entry.promise = (async () => {
+      const blob = await source(track, controller.signal);
+      if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const made = URL.createObjectURL(blob);
+      urls.set(track.id, made);
+      pruneUrls();
+      return made;
+    })().finally(() => {
+      if (inflight.get(track.id) === entry) inflight.delete(track.id);
+    });
+    inflight.set(track.id, entry);
+    return entry.promise;
+  }
+
+  // Prefetches the next two songs sequentially (+1 first, then +2) so the next track finishes sooner.
+  async function prefetch() {
+    const gen = ++prefetchGen;
+    const n = state.order.length;
+    if (n < 2) return;
+    const seen = new Set([state.order[state.index]]);
+    for (const d of [1, 2]) {
+      if (gen !== prefetchGen) return;
+      const id = state.order[(state.index + d) % n];
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const track = state.tracks.get(id);
+      if (!track || urls.has(id)) continue;
+      try {
+        await url(track);
+        if (gen === prefetchGen) onChange('ready');
+      } catch (error) {
+        if (error.name === 'AbortError') return;
+        if (error instanceof SignInNeeded) return;
+        log(`Couldn't get “${track.title}” ready: ${error.message}`);
+      }
+    }
+  }
+
+  function handlePlayError(track, why, error) {
+    state.playing = false;
+    state.loading = false;
+    if (error instanceof SignInNeeded) state.problem = { message: 'Sign in to Google to play songs that aren’t on this phone', signIn: true };
+    else if (error.name === 'NotAllowedError') state.problem = { message: 'Tap play to start' };
+    else state.problem = { message: navigator.onLine === false ? 'No connection, and this song isn’t on this phone' : `Couldn't play “${track.title}”: ${error.message}` };
+    log(`Couldn't start “${track.title}”${why ? ` (${why})` : ''}: ${error.name} ${error.message}`);
+    changed(false);
   }
 
   async function start(at = 0, why = '') {
     const track = current();
     if (!track) return;
     const mine = ++attempt;
-    state.loading = true; state.problem = null; changed();
+    prefetchGen++;
+    state.problem = null;
+
+    const cachedSrc = urls.get(track.id);
+    if (cachedSrc) {
+      // Fast path: already in memory, so start audio synchronously inside the tap gesture.
+      abortExcept(nearbyIds([0, 1, 2]));
+      state.loading = false;
+      if (audio.src !== cachedSrc) audio.src = cachedSrc;
+      if (at) audio.currentTime = at;
+      listened = 0; lastTime = at; counted = false;
+      const playPromise = audio.play();
+      changed(true);
+      try {
+        await playPromise;
+        if (mine !== attempt) return;
+        state.resumeAt = 0;
+        log(`Playing “${track.title}”${why ? ` (${why})` : ''}`);
+        session(track);
+        prefetch();
+      } catch (error) {
+        if (mine !== attempt) return;
+        handlePlayError(track, why, error);
+      }
+      return;
+    }
+
+    // Cancel competing downloads and begin fetching/reading BEFORE rendering so I/O overlaps with UI work.
+    abortExcept(new Set([track.id]));
+    const pending = url(track);
+    state.loading = true;
+    changed(true);
     try {
-      const src = await url(track);
+      const src = await pending;
       if (mine !== attempt) return;
       if (audio.src !== src) audio.src = src;
       if (at) audio.currentTime = at;
       listened = 0; lastTime = at; counted = false;
       await audio.play();
+      if (mine !== attempt) return;
       state.resumeAt = 0;
+      state.loading = false;
       log(`Playing “${track.title}”${why ? ` (${why})` : ''}`);
       session(track);
+      changed(false);
       prefetch();
     } catch (error) {
       if (mine !== attempt) return;
-      state.playing = false;
-      if (error instanceof SignInNeeded) state.problem = { message: 'Sign in to Google to play songs that aren’t on this phone', signIn: true };
-      else if (error.name === 'NotAllowedError') state.problem = { message: 'Tap play to start' };
-      else state.problem = { message: navigator.onLine === false ? 'No connection, and this song isn’t on this phone' : `Couldn't play “${track.title}”: ${error.message}` };
-      log(`Couldn't start “${track.title}”${why ? ` (${why})` : ''}: ${error.name} ${error.message}`);
-    } finally {
-      if (mine === attempt) { state.loading = false; changed(); }
+      handlePlayError(track, why, error);
     }
   }
 
@@ -99,34 +188,36 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     } catch {}
   }
 
-  audio.addEventListener('play', () => { state.playing = true; changed(); });
-  audio.addEventListener('pause', () => { state.playing = false; changed(); });
+  audio.addEventListener('play', () => { state.playing = true; changed(false); });
+  audio.addEventListener('pause', () => { state.playing = false; changed(true); });
   audio.addEventListener('loadedmetadata', position);
+  let saveTimer = null;
   audio.addEventListener('timeupdate', () => {
     const t = audio.currentTime, step = t - lastTime;
     lastTime = t;
     if (!audio.paused && step > 0 && step < 2) listened += step;
     if (!counted && listened >= playThreshold(audio.duration)) { counted = true; const track = current(); if (track) onPlayed(track); }
     onChange('time');
+    if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; remember(); }, 5000);
   });
   audio.addEventListener('ended', () => {
     if (state.repeat === 'one') { start(0, 'repeat'); return; }
-    if (state.index + 1 >= state.order.length && state.repeat === 'off') { state.playing = false; changed(); return; }
+    if (state.index + 1 >= state.order.length && state.repeat === 'off') { state.playing = false; changed(true); return; }
     api.next('next song');
   });
   audio.addEventListener('error', () => {
     if (!audio.src) return;
     log(`Audio error ${audio.error?.code || ''} on “${current()?.title}”`);
   });
-  let saveTimer = null;
-  audio.addEventListener('timeupdate', () => { if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; remember(); }, 5000); });
+  window.addEventListener('pagehide', remember);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') remember(); });
 
   const api = {
     audio,
     state,
     current,
     // Replace the known songs (after a refresh). The queue keeps the songs that still exist.
-    setTracks(tracks) {
+    setTracks(tracks, { silent = false } = {}) {
       state.tracks = new Map(tracks.map((t) => [t.id, t]));
       const live = (ids) => ids.filter((id) => state.tracks.has(id));
       const was = state.order[state.index];
@@ -134,7 +225,7 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       state.original = live(state.original);
       const at = state.order.indexOf(was);
       state.index = at >= 0 ? at : Math.min(state.index, Math.max(0, state.order.length - 1));
-      changed();
+      if (!silent) changed(true);
     },
     // Play a list, starting at one of its songs.
     playList(ids, startId, { shuffle = state.shuffle } = {}) {
@@ -172,12 +263,15 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       state.shuffle = on;
       state.order = on ? shuffled(state.original.length ? state.original : state.order, id) : (state.original.length ? [...state.original] : state.order);
       state.index = Math.max(0, state.order.indexOf(id));
-      changed();
+      abortExcept(nearbyIds([0, 1, 2]));
+      changed(true);
       prefetch();
     },
-    cycleRepeat() { state.repeat = { off: 'all', all: 'one', one: 'off' }[state.repeat]; changed(); },
+    cycleRepeat() { state.repeat = { off: 'all', all: 'one', one: 'off' }[state.repeat]; changed(true); },
     upNext(n = 30) { return state.order.slice(state.index + 1, state.index + 1 + n).map((id) => state.tracks.get(id)).filter(Boolean); },
     ready: (id) => urls.has(id),
+    // Pre-warms a song already known to be offline (zero network) so tapping Resume is instant.
+    warm(track) { if (track && !urls.has(track.id) && !inflight.has(track.id)) url(track).catch(() => {}); },
     // The song `delta` places away in the queue, wrapping around.
     peek(delta) { const n = state.order.length; return n ? state.tracks.get(state.order[(state.index + delta + n) % n]) : null; },
     refreshSession() { const t = current(); if (t && state.playing) session(t); },

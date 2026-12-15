@@ -82,11 +82,12 @@ function faces(track, size = '') {
 }
 
 // ---------- Player ----------
-async function source(track) {
+async function source(track, signal) {
   const kept = await offline.song(track);
   if (kept) return kept;
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const started = performance.now();
-  const blob = await drive.download(track.id);
+  const blob = await drive.download(track.id, signal);
   log(`Downloaded “${track.title}”: ${lib.megabytes(blob.size)} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
   if (ui.keep && offline.usable) {
     offline.keepSong(track, blob).then(() => { ui.offline.add(track.id); render(); })
@@ -97,7 +98,11 @@ async function source(track) {
 const player = createPlayer({
   source,
   log,
-  onChange: (what) => (what === 'time' ? renderTime() : render()),
+  onChange: (what) => {
+    if (what === 'time') renderTime();
+    else if (what === 'ready') { if (ui.sheet === 'player') renderSheet(); }
+    else render();
+  },
   onPlayed: (track) => { sync.played(track); log(`Counted a play of “${track.title}”`); },
   artwork: (track) => {
     const url = track.singers.map((s) => picture(s)).find(Boolean);
@@ -403,17 +408,22 @@ const actions = {
 async function downloadAll() {
   const missing = tracks.filter((t) => !ui.offline.has(t.id));
   let stopped = false;
-  ui.downloading = { done: 0, total: missing.length, stop: () => { stopped = true; } };
+  let controller = null;
+  ui.downloading = { done: 0, total: missing.length, stop: () => { stopped = true; controller?.abort(); } };
   await offline.persist();
   render();
   for (const t of missing) {
     if (stopped) break;
     try {
-      await offline.keepSong(t, await drive.download(t.id));
+      controller = new AbortController();
+      await offline.keepSong(t, await drive.download(t.id, controller.signal));
       ui.offline.add(t.id);
     } catch (error) {
+      if (error.name === 'AbortError') break;
       ui.error = error instanceof SignInNeeded ? 'Sign-in ran out during the download. Sign in and choose Download all again.' : `Stopped downloading at “${t.title}”: ${error.message}`;
       break;
+    } finally {
+      controller = null;
     }
     ui.downloading.done += 1;
     render();
@@ -537,7 +547,12 @@ if ('serviceWorker' in navigator && !demo) navigator.serviceWorker.register('sw.
 log(`Opened Listen version ${VERSION}${navigator.standalone ? ' from the Home Screen' : ''}`);
 wasAuthed = drive.authed();
 build();
-offline.songs(tracks).then((ids) => { ui.offline = ids; render(); });
+offline.songs(tracks).then((ids) => {
+  ui.offline = ids;
+  render();
+  const cur = player.current();
+  if (cur && ids.has(cur.id)) player.warm(cur);
+});
 render();
 if (drive.authed()) refresh();
 checkVersion();

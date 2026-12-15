@@ -53,11 +53,16 @@ export function createSync({ drive, onChange, log }) {
   async function pull() {
     const files = await drive.appFiles();
     const extrasFile = files.find((f) => f.name === 'extras.json');
-    extras = extrasFile ? await drive.readJson(extrasFile.id).catch((error) => { log(`Couldn't read extras.json: ${error.message}`); return extras; }) : null;
     const theirs = files.filter((f) => /^events-.+\.json$/.test(f.name) && f.name !== `events-${device}.json`);
-    others = (await Promise.all(theirs.map((f) => drive.readJson(f.id).catch(() => null)))).filter((f) => f?.events);
     const folder = files.find((f) => f.name === 'pictures' && f.mimeType === 'application/vnd.google-apps.folder');
-    pictures = folder ? Object.fromEntries((await drive.children(folder.id)).map((f) => [f.name, { id: f.id, modified: f.modifiedTime }])) : {};
+    const [nextExtras, nextOthers, picFiles] = await Promise.all([
+      extrasFile ? drive.readJson(extrasFile.id).catch((error) => { log(`Couldn't read extras.json: ${error.message}`); return extras; }) : null,
+      Promise.all(theirs.map((f) => drive.readJson(f.id).catch(() => null))),
+      folder ? drive.children(folder.id) : [],
+    ]);
+    extras = nextExtras;
+    others = nextOthers.filter((f) => f?.events);
+    pictures = Object.fromEntries(picFiles.map((f) => [f.name, { id: f.id, modified: f.modifiedTime }]));
     store.set('extras', extras);
     store.set('others', others);
     store.set('pictures', pictures);

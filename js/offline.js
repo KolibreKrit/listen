@@ -1,12 +1,18 @@
 // Songs and pictures kept on this device in Cache Storage, so they play with no network or sign-in.
 const AUDIO = 'listen-audio-v1';
 const PICTURES = 'listen-pictures-v1';
-const key = (kind, id, version) => new URL(`__${kind}/${id}?v=${encodeURIComponent(version || '')}`, location.href).href;
+const base = new URL('./', location.href).href;
+const key = (kind, id, version) => `${base}__${kind}/${id}?v=${encodeURIComponent(version || '')}`;
 const usable = typeof caches !== 'undefined';
+const opened = new Map();
 
-async function open(name) {
-  if (!usable) throw new Error('This browser cannot keep songs offline');
-  return caches.open(name);
+function open(name) {
+  if (!usable) return Promise.reject(new Error('This browser cannot keep songs offline'));
+  if (!opened.has(name)) {
+    const p = caches.open(name).catch((error) => { opened.delete(name); throw error; });
+    opened.set(name, p);
+  }
+  return opened.get(name);
 }
 
 export const offline = {
@@ -25,9 +31,10 @@ export const offline = {
   },
   async keepSong(track, blob) {
     const cache = await open(AUDIO);
+    const target = key('audio', track.id, track.modified);
     for (const request of await cache.keys())
-      if (request.url.includes(`/__audio/${track.id}?`)) await cache.delete(request); // older versions
-    await cache.put(key('audio', track.id, track.modified), new Response(blob, { headers: { 'Content-Type': blob.type || 'audio/mpeg' } }));
+      if (request.url !== target && request.url.includes(`/__audio/${track.id}?`)) await cache.delete(request); // older versions
+    await cache.put(target, new Response(blob, { headers: { 'Content-Type': blob.type || 'audio/mpeg' } }));
   },
   async forgetSongs(keepIds = new Set()) {
     if (!usable) return;

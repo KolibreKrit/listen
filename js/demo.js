@@ -53,7 +53,14 @@ export function createDemoDrive() {
     about: async () => ({ emailAddress: 'demo@example.com', displayName: 'Demo' }),
     findFolder: async (text) => ({ id: 'demo-folder', name: text.trim() || 'Demo songs' }),
     listAudio: async () => { await wait(200); return files; },
-    download: async (id) => { await wait(300); return tone(Number(id.replace(/\D/g, '')) || 1); },
+    download: async (id, signal) => {
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        const t = setTimeout(resolve, 300);
+        signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+      });
+      return tone(Number(id.replace(/\D/g, '')) || 1);
+    },
     appFiles: async () => [{ id: 'extras', name: 'extras.json', modifiedTime: extras.generated_at, mimeType: 'application/json' },
       ...[...written.keys()].map((name) => ({ id: name, name, modifiedTime: new Date().toISOString(), mimeType: 'application/json' }))],
     children: async () => [],
