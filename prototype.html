@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Listen prototype</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --line:#e7e5e4; --accent:#7c3aed; --card:#fff; --bad:#b91c1c; --good:#15803d; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0c0a09; --fg:#f5f5f4; --muted:#a8a29e; --line:#292524; --accent:#a78bfa; --card:#1c1917; --bad:#f87171; --good:#4ade80; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.45 -apple-system, system-ui, sans-serif; padding:16px 16px 48px; max-width:720px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:15px; margin:24px 0 8px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .note { color:var(--muted); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; padding:8px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  input { font:inherit; padding:8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); flex:1; min-width:0; }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 12px; margin:0; } dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
+  ol.tracks { list-style:none; padding:0; margin:0; max-height:320px; overflow:auto; }
+  ol.tracks li { padding:8px 4px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:8px; }
+  ol.tracks li.now { color:var(--accent); font-weight:600; }
+  ol.tracks small { color:var(--muted); white-space:nowrap; }
+  #log { font:12px/1.4 ui-monospace, Menlo, monospace; white-space:pre-wrap; max-height:360px; overflow:auto; margin:0; }
+  .bad { color:var(--bad); } .good { color:var(--good); }
+  audio { width:100%; margin-top:8px; }
+</style>
+</head>
+<body>
+<h1>Listen prototype <span class="note">(throwaway)</span></h1>
+<p class="note">This page checks whether a Listen page with no Mac behind it can work on your phone. It answers four questions: does Google sign-in work, and how often does it ask again? Does a song start quickly when it downloads from Drive? Does the next song start while the screen is locked? Can the page save a small sync file to a private Drive folder? Everything it does goes into the log at the bottom, which survives reloads, so you can read it after unlocking.</p>
+
+<h2>1 · Setup</h2>
+<div class="card">
+  <div class="row"><input id="client" placeholder="Google OAuth client ID (….apps.googleusercontent.com)"><button id="saveClient">Save</button></div>
+  <p class="note" id="clientNote"></p>
+</div>
+
+<h2>2 · Sign-in</h2>
+<div class="card">
+  <dl id="auth"></dl>
+  <div class="row" style="margin-top:8px"><button class="primary" id="signin">Sign in with Google</button><button id="forget">Forget token</button></div>
+</div>
+
+<h2>3 · Play from Drive</h2>
+<div class="card">
+  <div class="row"><button class="primary" id="list">Load Random Covers</button><button id="prev">Previous</button><button id="next">Next</button></div>
+  <audio id="audio" controls></audio>
+  <dl id="now" style="margin-top:8px"></dl>
+  <ol class="tracks" id="tracks"></ol>
+</div>
+
+<h2>4 · Sync file</h2>
+<div class="card">
+  <p class="note">Writes “listen-sync PROTOTYPE.json” into a private folder “svpstarter Listen PROTOTYPE” at the top of My Drive. Safe to delete afterwards.</p>
+  <div class="row"><button class="primary" id="sync">Write a test entry</button></div>
+  <dl id="syncState" style="margin-top:8px"></dl>
+</div>
+
+<h2>Log</h2>
+<div class="card">
+  <div class="row" style="margin-bottom:8px"><button id="clearLog">Clear log</button><button id="copyLog">Copy log</button></div>
+  <pre id="log"></pre>
+</div>
+
+<script>
+// ---- Drive module: no DOM. Everything the real page would keep lives here. ----
+const Drive = (() => {
+  const API = 'https://www.googleapis.com/drive/v3';
+  const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+  const FOLDER = 'application/vnd.google-apps.folder';
+  const esc = (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  let token = null; // { value, expiresAt }
+
+  const authed = () => !!token && Date.now() < token.expiresAt - 30000;
+  async function call(url, init = {}) {
+    if (!authed()) throw Object.assign(new Error('Sign-in expired'), { code: 'expired' });
+    const response = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token.value}` } });
+    if (response.status === 401) throw Object.assign(new Error('Drive said 401 (sign-in no longer valid)'), { code: 'expired' });
+    if (!response.ok) throw new Error(`Drive error ${response.status}: ${(await response.text()).slice(0, 200)}`);
+    return response;
+  }
+  async function find(q, fields = 'files(id,name,owners(me))') {
+    const r = await call(`${API}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=200&orderBy=name`);
+    return (await r.json()).files;
+  }
+  return {
+    setToken: (value, expiresIn) => { token = { value, expiresAt: Date.now() + expiresIn * 1000 }; return token; },
+    restore: (saved) => { token = saved; },
+    token: () => token,
+    authed,
+    async covers() {
+      const folders = await find(`name='Random Covers' and mimeType='${FOLDER}' and trashed=false`);
+      const folder = folders.find((f) => f.owners?.some((o) => o.me)) || folders[0];
+      if (!folder) throw new Error('No “Random Covers” folder in this Google account');
+      const files = await find(`'${folder.id}' in parents and mimeType='audio/mpeg' and trashed=false`,
+        'files(id,name,size,modifiedTime)');
+      return files.map((f) => {
+        const [singers, ...rest] = f.name.replace(/\.mp3$/i, '').split(' - ');
+        return { id: f.id, name: f.name, title: rest.join(' - ') || singers, singers: rest.length ? singers : '', bytes: +f.size, modified: f.modifiedTime };
+      });
+    },
+    // Downloads one MP3 in full; reports when the first bytes arrived and when it finished.
+    async download(id, signal) {
+      const started = performance.now();
+      const r = await call(`${API}/files/${id}?alt=media`, { signal });
+      const firstByte = performance.now() - started;
+      const blob = await r.blob();
+      return { blob, firstByte, total: performance.now() - started };
+    },
+    async writeSync(entry) {
+      const folderName = 'svpstarter Listen PROTOTYPE', fileName = 'listen-sync PROTOTYPE.json';
+      let [folder] = await find(`name='${esc(folderName)}' and mimeType='${FOLDER}' and 'root' in parents and trashed=false`);
+      if (!folder) folder = await (await call(`${API}/files?fields=id,name`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: folderName, mimeType: FOLDER, parents: ['root'] }) })).json();
+      let [file] = await find(`name='${esc(fileName)}' and '${folder.id}' in parents and trashed=false`);
+      let data = { entries: [] };
+      if (file) data = await (await call(`${API}/files/${file.id}?alt=media`)).json();
+      data.entries.push(entry);
+      const body = JSON.stringify(data, null, 2);
+      if (file) {
+        await call(`${UPLOAD}/files/${file.id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+      } else {
+        const boundary = 'proto' + Math.random().toString(16).slice(2);
+        const multipart = `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ name: fileName, parents: [folder.id], mimeType: 'application/json' })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`;
+        file = await (await call(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body: multipart })).json();
+      }
+      return { folder: folder.name, file: fileName, count: data.entries.length };
+    },
+  };
+})();
+
+// ---- Page shell (throwaway) ----
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(key, fallback) { try { return JSON.parse(localStorage.getItem('listen-proto-' + key)) ?? fallback; } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem('listen-proto-' + key, JSON.stringify(value)); } catch {} },
+};
+const SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
+const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
+const ms = (n) => (n / 1000).toFixed(1) + ' s';
+const clock = (t) => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+let logLines = store.get('log', []);
+function log(message, tone = '') {
+  const screen = document.visibilityState === 'visible' ? 'screen on' : 'screen off/hidden';
+  logLines.push({ t: Date.now(), message, tone, screen });
+  logLines = logLines.slice(-400);
+  store.set('log', logLines);
+  renderLog();
+}
+function renderLog() {
+  $('log').innerHTML = logLines.slice().reverse().map((l) =>
+    `<span class="${l.tone}">${clock(l.t)} · ${l.screen} · ${l.message.replace(/</g, '&lt;')}</span>`).join('\n');
+}
+
+// Sign-in
+let tokenClient = null, signins = store.get('signins', []);
+const saved = store.get('token', null);
+if (saved && saved.expiresAt > Date.now()) Drive.restore(saved);
+function renderAuth() {
+  const t = Drive.token();
+  const left = t ? Math.round((t.expiresAt - Date.now()) / 60000) : null;
+  const rows = [
+    ['Signed in', Drive.authed() ? `<span class="good">yes</span>, about ${left} min left` : '<span class="bad">no</span>'],
+    ['Opened as', navigator.standalone ? 'Home Screen app' : 'browser tab'],
+    ['Sign-ins so far', `${signins.length}`],
+    ['Last few', signins.slice(-5).reverse().map((s) => `${clock(s.t)} (${s.why})`).join('<br>') || '—'],
+  ];
+  $('auth').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+}
+setInterval(renderAuth, 30000);
+
+function initGoogle() {
+  const clientId = store.get('client', '');
+  $('client').value = clientId;
+  $('clientNote').textContent = clientId ? 'Client ID saved on this device.' : 'Paste the client ID from Google Cloud once; it stays on this device.';
+  if (!clientId || !window.google?.accounts?.oauth2) return;
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: clientId, scope: SCOPES,
+    callback: (response) => {
+      if (response.error) { log(`Sign-in failed: ${response.error} ${response.error_description || ''}`, 'bad'); return; }
+      const both = google.accounts.oauth2.hasGrantedAllScopes(response, ...SCOPES.split(' '));
+      store.set('token', Drive.setToken(response.access_token, +response.expires_in));
+      signins.push({ t: Date.now(), why: pendingWhy }); store.set('signins', signins);
+      log(`Signed in (${pendingWhy}); good for ${Math.round(response.expires_in / 60)} min; both permissions granted: ${both}`, both ? 'good' : 'bad');
+      renderAuth();
+    },
+    error_callback: (error) => log(`Sign-in window problem: ${error.type} (${error.message || ''})`, 'bad'),
+  });
+}
+let pendingWhy = 'tap';
+function signIn(why) { if (!tokenClient) { log('Save a client ID first', 'bad'); return; } pendingWhy = why; tokenClient.requestAccessToken({ prompt: '' }); }
+$('signin').onclick = () => signIn('tap');
+$('forget').onclick = () => { store.set('token', null); Drive.restore(null); log('Forgot the saved token'); renderAuth(); };
+$('saveClient').onclick = () => { store.set('client', $('client').value.trim()); initGoogle(); log('Saved client ID'); };
+
+// Player
+const audio = $('audio');
+let tracks = [], index = -1, cache = new Map(), loading = new Map();
+function renderTracks() {
+  $('tracks').innerHTML = tracks.map((t, i) => `<li data-i="${i}" class="${i === index ? 'now' : ''}"><span>${t.title}<br><small>${t.singers}</small></span><small>${mb(t.bytes)}${cache.has(t.id) ? ' · ready' : ''}</small></li>`).join('');
+}
+$('tracks').onclick = (e) => { const li = e.target.closest('li'); if (li) play(+li.dataset.i, 'tapped in list'); };
+$('list').onclick = async () => {
+  try { tracks = await Drive.covers(); log(`Listed ${tracks.length} MP3s from Random Covers`, 'good'); renderTracks(); }
+  catch (error) { log(`Could not list: ${error.message}`, 'bad'); }
+};
+function fetchTrack(i, why) {
+  const t = tracks[i];
+  if (!t || cache.has(t.id)) return Promise.resolve(cache.get(t?.id));
+  if (loading.has(t.id)) return loading.get(t.id);
+  const job = Drive.download(t.id).then(({ blob, firstByte, total }) => {
+    const url = URL.createObjectURL(blob);
+    cache.set(t.id, url); loading.delete(t.id);
+    log(`Downloaded “${t.title}” (${why}): ${mb(blob.size)}, first bytes ${ms(firstByte)}, done ${ms(total)}`, 'good');
+    for (const [id, u] of cache) if (![index - 1, index, index + 1, index + 2].some((j) => tracks[j]?.id === id)) { URL.revokeObjectURL(u); cache.delete(id); }
+    renderTracks();
+    return url;
+  }).catch((error) => { loading.delete(t.id); log(`Download of “${t.title}” failed (${why}): ${error.message}`, 'bad'); throw error; });
+  loading.set(t.id, job);
+  return job;
+}
+async function play(i, why) {
+  if (!tracks.length) return;
+  i = (i + tracks.length) % tracks.length;
+  index = i; renderTracks();
+  const t = tracks[i];
+  const asked = performance.now();
+  try {
+    const url = await fetchTrack(i, 'to play now');
+    if (index !== i) return;
+    audio.src = url;
+    await audio.play();
+    log(`Playing “${t.title}” (${why}); started ${ms(performance.now() - asked)} after asking`, 'good');
+  } catch (error) {
+    log(`Could not start “${t.title}” (${why}): ${error.name || ''} ${error.message}`, 'bad');
+    if (error.code === 'expired') log('Needs a tap on “Sign in with Google” to continue', 'bad');
+    return;
+  }
+  renderNow();
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.singers, album: 'Random Covers' });
+  fetchTrack(i + 1, 'getting the next song ready').catch(() => {});
+}
+function renderNow() {
+  const t = tracks[index]; if (!t) return;
+  $('now').innerHTML = `<dt>Now</dt><dd>${t.title} · ${t.singers}</dd><dt>Next ready</dt><dd>${cache.has(tracks[(index + 1) % tracks.length]?.id) ? 'yes' : 'not yet'}</dd>`;
+}
+audio.addEventListener('ended', () => { log('Song ended; moving on by itself'); play(index + 1, 'automatic next'); });
+audio.addEventListener('stalled', () => log('Audio stalled'));
+$('next').onclick = () => play(index + 1, 'tapped Next');
+$('prev').onclick = () => play(index - 1, 'tapped Previous');
+if ('mediaSession' in navigator) {
+  navigator.mediaSession.setActionHandler('nexttrack', () => play(index + 1, 'lock-screen Next'));
+  navigator.mediaSession.setActionHandler('previoustrack', () => play(index - 1, 'lock-screen Previous'));
+  navigator.mediaSession.setActionHandler('play', () => audio.play().then(() => log('Resumed (lock screen)')).catch((e) => log(`Resume failed: ${e.message}`, 'bad')));
+  navigator.mediaSession.setActionHandler('pause', () => { audio.pause(); log('Paused (lock screen)'); });
+}
+setInterval(renderNow, 5000);
+document.addEventListener('visibilitychange', () => log(`Screen ${document.visibilityState === 'visible' ? 'came back' : 'went away'}`));
+
+// Sync file
+$('sync').onclick = async () => {
+  try {
+    const result = await Drive.writeSync({ at: new Date().toISOString(), from: navigator.userAgent.slice(0, 80) });
+    $('syncState').innerHTML = `<dt>Folder</dt><dd>${result.folder}</dd><dt>File</dt><dd>${result.file}</dd><dt>Entries</dt><dd>${result.count}</dd>`;
+    log(`Wrote sync entry #${result.count}`, 'good');
+  } catch (error) { log(`Sync write failed: ${error.message}`, 'bad'); }
+};
+
+$('clearLog').onclick = () => { logLines = []; store.set('log', logLines); renderLog(); };
+$('copyLog').onclick = () => navigator.clipboard.writeText(logLines.map((l) => `${clock(l.t)} · ${l.screen} · ${l.message}`).join('\n')).then(() => log('Copied log'));
+
+renderLog(); renderAuth();
+window.addEventListener('load', initGoogle);
+</script>
+<script src="https://accounts.google.com/gsi/client" async onload="initGoogle()"></script>
+</body>
+</html>
