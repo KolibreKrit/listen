@@ -66,10 +66,11 @@ async function stage(minVersion = 0) {
       if (!response.ok) throw new Error(`HTTP ${response.status} for ${file}`);
       return [file, response];
     }));
-    // GitHub Pages stamps every file of one publish with the same time. Different times mean a
+    // GitHub Pages stamps the files of one publish within a few seconds. Times further apart mean a
     // publish is still spreading, so give up rather than keep a mix; the next check tries again.
+    const times = fetched.map(([, r]) => Date.parse(r.headers.get('last-modified')));
     if (fetched.every(([, r]) => r.headers.get('server') === 'GitHub.com')
-      && new Set(fetched.map(([, r]) => r.headers.get('last-modified'))).size > 1) {
+      && Math.max(...times) - Math.min(...times) > 15_000) {
       throw new Error('A new version is still being published');
     }
     const verEntry = fetched.find(([f]) => f === 'js/version.js');
