@@ -91,7 +91,6 @@ export function createSync({ drive, onChange, log }) {
     played: (track) => record('play', track.name),
     pull,
     push,
-    pending: () => dirty,
     device,
   };
 }

@@ -9,29 +9,29 @@ few made-up songs and keeps nothing.
 
 ## What it does
 
-- Lists the MP3s in one Drive folder, with search, sorting (recently saved, title, singer, most
-  and recently played) and filters (favorites, songs on this phone, and any statuses a companion
-  tool supplies).
+- Lists the MP3s in one Drive folder, with search, sorting (newest, title, singer, most and
+  recently played) and filters (favorites, downloaded, and any statuses a companion tool supplies).
+  The address keeps the view, so a reload or a shared link opens the same one.
 - Optionally, a second playlist, **Other songs**: everything else in a bigger folder and the
   folders inside it. New folders show up by themselves. If a folder has the same song as a WAV and
   as a smaller file, the smaller one is listed.
-- Play, Shuffle, Previous/Next, repeat, seeking and an Up next list. Songs keep playing with the
+- Play, Shuffle, Previous/Next, repeat, seeking and a queue. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
 - **Play next** and **Add to queue** in each song's ⋯ menu. Queued songs play before the rest of the
-  list, even if you start a different song meanwhile. In Up next you can drag songs into another
+  list, even if you start a different song meanwhile. In the queue you can drag songs into another
   order or remove them.
 - In the full player, swipe left or right to change song and pull down to close it.
 - Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
   one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
-- Gets the next two songs ready ahead of time and, unless you turn it off, keeps each song on the
-  phone after playing it. Songs on the phone play with no connection and no sign-in; Settings can
-  download a whole playlist or clear the phone.
-- Stars and play counts, saved to a private folder in your Drive ("Listen app data"). A play
+- Gets the next two songs ready ahead of time and, unless you turn it off, downloads each song
+  as it plays. Downloaded songs play with no connection and no sign-in; Settings can download a
+  whole playlist or remove the downloads.
+- Favorites and play counts, saved to a private folder in your Drive ("Listen app data"). A play
   counts after 30 seconds or half the song, whichever comes first.
 - Add it to your Home Screen (Share → Add to Home Screen) to open it like an app.
 
-Google sign-in lasts an hour. After that the page keeps playing songs already on the phone or
-already fetched, and the next one it needs from Drive asks you to sign in again with one tap.
+Google sign-in lasts an hour. After that the page keeps playing downloaded songs, and the next
+one it needs from Drive asks you to sign in again with one tap.
 
 ## Run your own copy
 
@@ -74,9 +74,10 @@ the test users you added in step 5. There is no client secret anywhere in this s
 The player reads your music folder and never changes it. Everything it writes goes in one
 folder it creates, "Listen app data" (rename it in `config.js` with `appFolder`):
 
-- `events-<device>.json`: this device's stars and plays, one numbered event each. Every device
+- `events-<device>.json`: this device's favorites and plays, one numbered event each. Every device
   writes only its own file, so two phones can't overwrite each other.
 - `log-<device>.txt`: a diagnostic log that saves itself while you're signed in.
+  Settings can copy it too.
 
 ### Extras from a companion tool
 
@@ -108,8 +109,8 @@ folder to "Listen app data". The player reads them if they're there:
   `Music/Sketches/Loose Thread.mp3`. Events name songs the same way. Every field is optional.
 - `favorite`, `plays` and `last_played` are the baseline. `merged` says, per device, the last
   event number already folded into that baseline, so the player counts only newer events.
-- `status` adds a dot and a filter chip. Its `tone` is `current`, `bounce`, `unknown` or
-  `missing`.
+- `status` adds a label to the song and a filter chip. Its `tone` is `current` (filter chip only),
+  `bounce`, `unknown` or `missing`.
 - `pictures` maps a singer to a file in the `pictures` folder.
 
 ## Changing the code

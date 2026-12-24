@@ -49,7 +49,7 @@ export function makeTrack(file, extra) {
   const artist = singers.join(' & ');
   const song = extra?.song_title || null;
   const name = file.path || file.name;
-  const byline = artist || parsed.recorded || file.folder || 'Unknown artist';
+  const byline = artist || parsed.recorded || file.folder || 'Unknown singer';
   return {
     id: file.id,
     name,
@@ -107,7 +107,7 @@ export function search(tracks, query) {
 }
 
 export const SORTS = [
-  ['saved', 'Recently saved'],
+  ['saved', 'Newest'],
   ['title', 'Title'],
   ['singers', 'Singer'],
   ['plays', 'Most played'],
@@ -127,29 +127,16 @@ export function sort(tracks, how, heard) {
   return [...tracks].sort(rules[how] || rules.saved);
 }
 
-// Filter chips: All, Favorites, On this phone, then one per status label the extras file uses.
+// Filter chips: All, Favorites, Downloaded, then one per status label the extras file uses. The first
+// three are always there, so the list below doesn't move when a song becomes the first of its kind.
 export function filters(tracks, heard, offline) {
-  let favorites = 0;
-  let kept = 0;
-  const statuses = new Map();
-  for (const t of tracks) {
-    if (heard.get(t.name)?.favorite) favorites++;
-    if (offline.has(t.id)) kept++;
-    const st = t.status;
-    if (st?.label) {
-      const existing = statuses.get(st.label);
-      if (existing) existing.count++;
-      else statuses.set(st.label, { tone: st.tone, count: 1 });
-    }
-  }
   const list = [
-    { key: 'all', label: 'All', count: tracks.length, test: () => true },
-    { key: 'favorites', label: 'Favorites', count: favorites, test: (t) => !!heard.get(t.name)?.favorite },
-    { key: 'offline', label: 'On this phone', count: kept, test: (t) => offline.has(t.id) },
+    { key: 'all', label: 'All', test: () => true },
+    { key: 'favorites', label: 'Favorites', none: 'No favorites', test: (t) => !!heard.get(t.name)?.favorite },
+    { key: 'downloaded', label: 'Downloaded', none: 'No downloaded songs', test: (t) => offline.has(t.id) },
   ];
-  for (const [label, { tone, count }] of statuses) {
-    list.push({ key: 'status:' + label, label, tone, count, test: (t) => t.status?.label === label });
-  }
+  const statuses = new Map(tracks.filter((t) => t.status?.label).map((t) => [t.status.label, t.status.tone]));
+  for (const [label, tone] of statuses) list.push({ key: 'status:' + label, label, tone, test: (t) => t.status?.label === label });
   return list;
 }
 

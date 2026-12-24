@@ -34,7 +34,9 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
       },
       error_callback: (error) => {
         const pending = waiting; waiting = null;
-        pending?.reject(new Error(error.type === 'popup_closed' ? 'Sign-in window closed' : `Sign-in failed (${error.type})`));
+        const problem = new Error(error.type === 'popup_failed_to_open' ? 'The browser blocked the Google sign-in window' : 'Google sign-in didn’t finish');
+        problem.closed = error.type === 'popup_closed'; // the listener closed it, so there's nothing to tell them
+        pending?.reject(problem);
       },
     });
     onAuth('ready');
@@ -62,10 +64,11 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
 
   async function call(url, init = {}) {
     if (!authed()) throw new SignInNeeded();
-    const response = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token.value}` } });
+    const response = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token.value}` } })
+      .catch((error) => { throw error.name === 'AbortError' ? error : new Error('Can’t reach Google Drive'); });
     if (response.status === 401) { token = null; store.set('token', null); onAuth('expired'); throw new SignInNeeded(); }
     if (!response.ok) {
-      const error = new Error(`Google Drive answered ${response.status}`);
+      const error = new Error(`Google Drive error ${response.status}`);
       error.status = response.status;
       throw error;
     }
