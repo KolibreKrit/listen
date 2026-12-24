@@ -24,6 +24,7 @@ const time = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute
 const els = {
   playAll: $('playAll'),
   shuffleAll: $('shuffleAll'),
+  download: $('download'),
   main: document.querySelector('main'),
   settingsBtn: $('settingsBtn'),
   banners: $('banners'),
@@ -95,10 +96,9 @@ const ui = {
   pulled: false,                     // the reload came from pulling the list down
   refreshedAt: 0,
   error: null,
-  errorAt: null,                     // the part of Settings it belongs to: 'account' | 'folder' | 'downloads' | null
+  errorAt: null,                     // the part of Settings it belongs to: 'account' | 'folder' | null
   offline: new Set(),
   keep: store.get('keep', true),
-  downloading: null,                 // { key, done, total, stop }
   update: false,
   seeking: false,
   queueOpen: false,                  // the player shows the queue instead of the picture
@@ -121,7 +121,7 @@ function onAuth(kind) {
   if (kind === 'signed-in') {
     log(`Signed in to Google; good until ${time(drive.expiresAt())}`);
     fail(null);
-    if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); }
+    if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); runDownloads(); }
   }
   if (kind === 'expired') log('Google sign-in ran out (Drive said 401)');
   render();
@@ -180,14 +180,14 @@ function art(track) {
 
 // ---------- Player ----------
 async function source(track, signal) {
-  const kept = await offline.song(track);
-  if (kept) return kept;
+  const saved = await offline.song(track);
+  if (saved) return saved;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const started = performance.now();
   const blob = await drive.download(track.id, signal);
   log(`Downloaded “${track.title}”: ${lib.megabytes(blob.size)} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
   if (ui.keep && offline.usable) {
-    offline.keepSong(track, blob).then(() => { ui.offline.add(track.id); offlineGen++; render(); })
+    offline.keepSong(track, blob).then(() => { kept(track.id); render(); })
       .catch((error) => log(`Couldn't keep “${track.title}” on this device: ${error.message}`));
   }
   return blob;
@@ -283,8 +283,8 @@ async function refresh() {
     store.set('files', ui.files);
     ui.refreshedAt = Date.now();
     build({ silent: true });
-    ui.offline = await offline.songs(allTracks);
-    offlineGen++;
+    await findKept();
+    downloadNew();
     log(`Loaded ${ui.files.length} songs from “${ui.folder.name}”${ui.otherFiles.length && ui.otherFolder ? ` and ${ui.otherFiles.length} others from “${ui.otherFolder.name}”` : ''}`);
   } catch (error) {
     if (!(error instanceof SignInNeeded)) {
@@ -367,6 +367,7 @@ function renderHead(view = visible()) {
     els.shuffleAll.disabled = empty;
     lastEmptyDisabled = empty;
   }
+  renderDownload(view.list);
   els.main.classList.toggle('reloading', ui.refreshing && ui.pulled);
 
   const name = ui.singer;
@@ -388,6 +389,25 @@ function renderHead(view = visible()) {
   } else if (several) {
     els.title.innerHTML = `<button data-action="openPlaylists" aria-haspopup="dialog"><span>${esc(playlist)}</span>${icon.down}</button>`;
   } else els.title.textContent = playlist;
+}
+
+// Downloads whatever the list shows: a playlist, a singer, a filter or a search.
+let lastDownloadSig = null;
+function renderDownload(list) {
+  const state = !list.length ? 'none' : list.some((t) => isQueued(t.id)) ? 'busy' : list.every((t) => ui.offline.has(t.id)) ? 'done' : 'none';
+  const share = state === 'busy' ? list.filter((t) => ui.offline.has(t.id)).length / list.length : 0;
+  const sig = [state, share, !list.length].join();
+  if (sig === lastDownloadSig) return;
+  const was = els.download.dataset.state;
+  lastDownloadSig = sig;
+  els.download.hidden = !offline.usable;
+  els.download.disabled = !list.length;
+  els.download.dataset.state = state;
+  if (state !== 'busy' || was !== 'busy') {
+    els.download.innerHTML = { none: icon.download, done: icon.downloaded, busy: icon.downloading }[state];
+    els.download.setAttribute('aria-label', { none: 'Download these songs', done: 'Remove downloads', busy: 'Stop downloading' }[state]);
+  }
+  if (state === 'busy') els.download.querySelector('circle + circle').style.strokeDashoffset = 100 - share * 100;
 }
 
 function banner(tone, text, button = '') {
@@ -880,8 +900,6 @@ function mountSettings(sheet) {
     </section>` : ''}
     ${offline.usable ? `<section><h3>Downloads</h3>
       <label class="toggle">Download songs as they play<input type="checkbox" data-action="keep"></label>
-      <div class="stack set-downloads"></div>
-      <p class="problem" data-at="downloads" role="alert" hidden></p>
     </section>` : ''}
     <section><h3>Troubleshooting</h3>
       <div class="stack"><button data-action="copyLog">Copy log</button></div>
@@ -895,7 +913,6 @@ function mountSettings(sheet) {
     folderTip,
     reload: sheet.querySelector('[data-action="refresh"]'),
     keepCheck: sheet.querySelector('input[data-action="keep"]'),
-    downloads: sheet.querySelector('.set-downloads'),
     problems: sheet.querySelectorAll('.problem'),
     last: {},
   };
@@ -926,23 +943,7 @@ function renderSettings(sheet) {
       + (allTracks.some((t) => t.other) && ui.otherFolder ? ` ${playlistName('other')} are the rest of “${ui.otherFolder.name}”.` : '');
   }
 
-  if (offline.usable) {
-    s.keepCheck.checked = ui.keep;
-    const nowId = player.current()?.id; // removing downloads leaves the song that's on
-    const missing = { main: 0, other: 0 };
-    let removable = 0;
-    for (const t of allTracks) {
-      if (!ui.offline.has(t.id)) missing[t.other ? 'other' : 'main'] += t.bytes || 1;
-      else if (t.id !== nowId) removable += t.bytes || 1;
-    }
-    const size = (bytes) => (bytes >= 1024 ? ` (${lib.megabytes(bytes)})` : ''); // Drive didn't say how big
-    const d = ui.downloading;
-    const downloadsHtml = ['main', 'other'].map((k) => (d?.key === k
-      ? `<button data-action="stopDownload">Stop downloading (${d.done} of ${d.total})</button>`
-      : missing[k] ? `<button data-action="downloadAll" data-key="${k}"${d ? ' disabled' : ''}>Download ${esc(playlistName(k))}${size(missing[k])}</button>` : '')).join('')
-      + (removable ? `<button data-action="forgetAll"${d ? ' disabled' : ''}>Remove downloads${size(removable)}</button>` : '');
-    if (last.downloadsHtml !== downloadsHtml) { s.downloads.innerHTML = downloadsHtml; last.downloadsHtml = downloadsHtml; }
-  }
+  if (s.keepCheck) s.keepCheck.checked = ui.keep;
 
   for (const p of s.problems) {
     const text = ui.errorAt === p.dataset.at && ui.error || '';
@@ -953,11 +954,14 @@ function renderSettings(sheet) {
 
 // ---------- Song menu, messages and singers ----------
 let toastTimer = null;
-function toast(text) {
+let undo = null; // what the button in the message does
+function toast(text, onUndo = null) {
+  undo = onUndo;
   els.toast.textContent = text;
+  if (undo) els.toast.insertAdjacentHTML('beforeend', '<button data-action="undo">Undo</button>');
   els.toast.classList.add('shown');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.remove('shown'), 2600);
+  toastTimer = setTimeout(hideToast, undo ? 8000 : 2600);
 }
 
 // An explanation that shows next to its button, on a tap or under a mouse.
@@ -984,6 +988,13 @@ function showMenu(label, html, close = 'Cancel') {
   els.menu.innerHTML = `${html}<button class="menu-cancel" data-action="closeMenu">${close}</button>`;
   els.menu.showModal();
 }
+function hideToast() {
+  clearTimeout(toastTimer);
+  els.toast.classList.remove('shown');
+  if (undo) els.toast.querySelector('button').disabled = true; // out of the keyboard's way too
+  undo = null;
+  deleteRemoved();
+}
 function openMenu(t) {
   const item = (action, svg, label, extra = '') => `<button data-action="${action}" data-id="${t.id}" ${extra}>${svg}<span>${esc(label)}</span></button>`;
   const more = (name) => allTracks.some((x) => x !== t && x.people.some((p) => lib.sameSinger(p, name)));
@@ -993,6 +1004,7 @@ function openMenu(t) {
     ${item('favorite', fav ? icon.starFilled : icon.star, fav ? 'Remove from favorites' : 'Add to favorites')}
     ${item('playNext', icon.playNext, 'Play next')}
     ${item('addToQueue', icon.queueAdd, 'Add to queue')}
+    ${!offline.usable ? '' : ui.offline.has(t.id) ? item('removeDownload', icon.remove, 'Remove download') : isQueued(t.id) ? item('stopDownload', icon.close, 'Stop downloading') : item('download', icon.download, 'Download')}
     ${people.map((name) => item('singer', icon.singer, `All songs by ${name}`, `data-singer="${esc(name)}"`)).join('')}`);
 }
 function openPlaylists() {
@@ -1163,7 +1175,7 @@ const actions = {
   openSettings() { openSheet('settings'); },
   closeSheet() { closeSheet(); },
   signIn() { fail(null); withDrive(null, () => render(), 'account'); },
-  signOut() { drive.signOut(); log('Signed out'); render(); },
+  signOut() { stopDownloads(allTracks); drive.signOut(); log('Signed out'); render(); },
   dismiss() { fail(null); renderBanners(); },
   async reload() {
     if ('serviceWorker' in navigator) {
@@ -1178,50 +1190,156 @@ const actions = {
   },
   refresh() { withDrive(null, () => refresh()); },
   keep(el) { ui.keep = el.checked; store.set('keep', ui.keep); },
-  async forgetAll() {
-    const keep = new Set([player.current()?.id].filter(Boolean));
-    await offline.forgetSongs(keep);
-    ui.offline = await offline.songs(allTracks);
-    offlineGen++;
-    log('Removed the downloaded songs');
-    render();
+  downloadList() {
+    const list = visible().list;
+    if (els.download.dataset.state === 'busy') { stopDownloads(list); return; }
+    if (els.download.dataset.state !== 'done') { withDrive(null, () => download(list)); return; }
+    const bytes = list.reduce((sum, t) => sum + t.bytes, 0);
+    showMenu('Downloads', `<button data-action="removeList">${icon.remove}<span>Remove downloads${bytes >= 1024 ? ` (${lib.megabytes(bytes)})` : ''}</span></button>`);
   },
-  downloadAll(el) { const key = el.dataset.key; withDrive(null, () => downloadAll(key), 'downloads'); },
-  stopDownload() { ui.downloading?.stop(); },
+  removeList() { els.menu.close(); removeDownloads(visible().list); },
+  download(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) withDrive(null, () => download([t])); },
+  stopDownload(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) stopDownloads([t]); },
+  removeDownload(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) removeDownloads([t]); },
+  undo() { undo?.(); hideToast(); },
   copyLog() {
     Promise.resolve(navigator.clipboard?.writeText(diag.text()) ?? Promise.reject())
       .then(() => toast('Log copied'), () => toast('Couldn’t copy the log'));
   },
 };
 
-async function downloadAll(key) {
-  const missing = inPlaylist(key).filter((t) => !ui.offline.has(t.id));
-  let stopped = false;
-  let controller = null;
+// ---------- Downloads ----------
+// A playlist downloaded as a whole stays that way: songs new to it download when the list loads.
+// Songs of it that were removed or stopped by themselves are left out until they're asked for.
+const wholeLists = new Set(store.get('wholeLists', [])); // see `listId`
+const leftOut = new Set(store.get('leftOut', []));       // song ids
+const removing = new Set(store.get('removing', []));     // ids of removed songs that Undo can still bring back
+let removingAll = false;  // nothing listed is left, so songs of folders chosen before go too
+let queued = [];      // { id, asked }, where `asked` means a problem with it is worth a message
+let current = null;   // { id, controller } of the one downloading now
+function saveDownloads() {
+  store.set('wholeLists', [...wholeLists]);
+  store.set('leftOut', [...leftOut]);
+  store.set('removing', [...removing]);
+}
+const listId = (key) => `${key}:${(key === 'other' ? ui.otherFolder : ui.folder)?.id}`; // another folder is another list
+const isQueued = (id) => queued.some((q) => q.id === id);
+
+function kept(id) {
+  ui.offline.add(id);
+  if (removing.delete(id)) saveDownloads();
+  offlineGen++;
+}
+async function findKept() {
+  let gen, gone, ids;
+  do { // again if a song came or went meanwhile
+    gen = offlineGen;
+    gone = [...removing];
+    ids = await offline.songs(allTracks);
+  } while (gen !== offlineGen);
+  for (const id of gone) ids.delete(id);
+  ui.offline = ids;
+  offlineGen++;
+}
+
+function download(list) {
+  if (navigator.onLine === false) { toast('No connection'); return; }
+  const ids = new Set(list.map((t) => t.id));
+  for (const key of ['main', 'other']) {
+    const songs = inPlaylist(key);
+    if (songs.length && songs.every((t) => ids.has(t.id))) wholeLists.add(listId(key));
+  }
+  for (const id of ids) {
+    leftOut.delete(id);
+    if (removing.has(id)) kept(id); // it's still here
+  }
+  saveDownloads();
   fail(null);
-  ui.downloading = { key, done: 0, total: missing.length, stop: () => { stopped = true; controller?.abort(); } };
-  await offline.persist();
+  offline.persist();
+  queue(list, true);
   render();
-  for (const t of missing) {
-    if (stopped) break;
-    try {
-      controller = new AbortController();
-      await offline.keepSong(t, await drive.download(t.id, controller.signal));
-      ui.offline.add(t.id);
-      offlineGen++;
-    } catch (error) {
-      if (error.name === 'AbortError') break;
-      fail(error instanceof SignInNeeded ? 'Signed out of Google. Sign in and download again.' : `Couldn’t download “${t.title}”: ${error.message}`, 'downloads');
-      break;
-    } finally {
-      controller = null;
+}
+function queue(list, asked) {
+  queued.push(...list.filter((t) => !ui.offline.has(t.id) && !isQueued(t.id)).map((t) => ({ id: t.id, asked })));
+  runDownloads();
+}
+function downloadNew() {
+  for (const key of ['main', 'other']) if (wholeLists.has(listId(key))) queue(inPlaylist(key).filter((t) => !leftOut.has(t.id)), false);
+}
+async function runDownloads() {
+  if (current) return;
+  while (queued.length && drive.authed() && navigator.onLine !== false) { // signing in or connecting again carries on
+    const { id, asked } = queued[0], t = byId(id);
+    if (t && !ui.offline.has(id)) {
+      current = { id, controller: new AbortController() };
+      try {
+        const blob = await drive.download(id, current.controller.signal);
+        if (current.controller.signal.aborted) continue;
+        await offline.keepSong(t, blob);
+        kept(id);
+      } catch (error) {
+        if (error.name === 'AbortError') continue;
+        if (error instanceof SignInNeeded || navigator.onLine === false) break;
+        log(`Couldn’t download “${t.title}”: ${error.message}`);
+        if (asked) fail(`Couldn’t download “${t.title}”: ${error.message}`);
+        if (!error.status) queued = []; // not about this song, so the others would fail too
+      } finally {
+        current = null;
+      }
     }
-    ui.downloading.done += 1;
+    queued = queued.filter((q) => q.id !== id);
     render();
   }
-  log(`Downloaded ${ui.downloading.done} of ${missing.length} songs`);
-  ui.downloading = null;
   render();
+}
+
+// Leaves songs out of the playlists that stay downloaded, or ends that if it's all of one.
+function leaveOut(ids) {
+  for (const key of ['main', 'other']) {
+    if (!wholeLists.has(listId(key))) continue;
+    const songs = inPlaylist(key), rest = songs.some((t) => !ids.has(t.id) && (ui.offline.has(t.id) || isQueued(t.id)));
+    if (!rest) wholeLists.delete(listId(key));
+    for (const t of songs) if (!rest) leftOut.delete(t.id); else if (ids.has(t.id) && !ui.offline.has(t.id)) leftOut.add(t.id);
+  }
+  saveDownloads();
+}
+function stopDownloads(list) {
+  const ids = new Set(list.map((t) => t.id));
+  queued = queued.filter((q) => !ids.has(q.id));
+  leaveOut(ids);
+  if (current && ids.has(current.id)) current.controller.abort();
+  render();
+}
+// The files stay until the message with Undo is gone.
+function removeDownloads(list) {
+  hideToast();
+  const ids = new Set(list.map((t) => t.id).filter((id) => ui.offline.has(id)));
+  const before = [[...wholeLists], [...leftOut]];
+  for (const id of ids) { ui.offline.delete(id); removing.add(id); }
+  offlineGen++;
+  removingAll = !ui.offline.size && !queued.length;
+  leaveOut(ids);
+  render();
+  toast(ids.size > 1 ? 'Downloads removed' : 'Download removed', () => {
+    wholeLists.clear(); before[0].forEach((x) => wholeLists.add(x));
+    leftOut.clear(); before[1].forEach((x) => leftOut.add(x));
+    for (const id of ids) if (removing.has(id)) kept(id);
+    removingAll = false;
+    saveDownloads();
+    render();
+  });
+}
+async function deleteRemoved() {
+  if (!removing.size) return;
+  const now = player.current()?.id; // its file may still be in use, so it goes the next time
+  const ids = new Set(removing), all = removingAll;
+  ids.delete(now);
+  removingAll = false;
+  try {
+    await offline.forgetSongs((id) => (ids.has(id) ? removing.has(id) : all && id !== now && !ui.offline.has(id) && !removing.has(id)));
+    for (const id of ids) removing.delete(id);
+    saveDownloads();
+  } catch (error) { log(`Couldn’t remove downloads: ${error.message}`); }
 }
 
 swipePlayer(els.player, {
@@ -1356,7 +1474,7 @@ document.addEventListener('visibilitychange', () => {
   sync.push();
   render();
 });
-window.addEventListener('online', renderBanners);
+window.addEventListener('online', () => { renderBanners(); runDownloads(); });
 window.addEventListener('offline', renderBanners);
 setInterval(() => {
   const now = drive.authed();
@@ -1372,12 +1490,11 @@ if ('serviceWorker' in navigator && !demo) navigator.serviceWorker.register('sw.
 log(`Opened Listen version ${VERSION}${navigator.standalone ? ' from the Home Screen' : ''}`);
 wasAuthed = drive.authed();
 build({ silent: true });
-offline.songs(allTracks).then((ids) => {
-  ui.offline = ids;
-  offlineGen++;
+deleteRemoved(); // what was waiting for Undo when the page closed
+findKept().then(() => {
   render();
   const cur = player.current();
-  if (cur && ids.has(cur.id)) player.warm(cur);
+  if (cur && ui.offline.has(cur.id)) player.warm(cur);
 });
 render();
 if (drive.authed()) refresh();

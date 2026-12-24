@@ -28,8 +28,12 @@ few made-up songs and keeps nothing.
 - Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
   one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
 - Gets the next two songs ready ahead of time and, unless you turn it off, downloads each song
-  as it plays. Downloaded songs play with no connection and no sign-in; Settings can download a
-  whole playlist or remove the downloads.
+  as it plays. Downloaded songs play with no connection and no sign-in.
+- The button beside Shuffle downloads the songs the list shows: a playlist, a singer, your favorites
+  or a search. Tap it again to stop, or afterwards to remove the downloads. One song's ⋯ menu does
+  the same for that song. A playlist you download whole stays that way: songs new to its folder
+  download when the list loads. To remove everything, show only Downloaded and use the button there,
+  once per playlist.
 - Favorites and play counts, saved to a private folder in your Drive ("Listen app data"). A play
   counts after 30 seconds or half the song, whichever comes first.
 - Add it to your Home Screen (Share → Add to Home Screen) to open it like an app.
