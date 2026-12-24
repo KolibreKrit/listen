@@ -107,7 +107,7 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     }
     const found = await list(`name=${quote(text.trim())} and mimeType='${FOLDER}' and trashed=false`, 'id,name,owners(me)');
     const folder = found.find((f) => f.owners?.some((o) => o.me)) || found[0];
-    if (!folder) throw new Error(`No folder called “${text.trim()}” in this Google account`);
+    if (!folder) throw Object.assign(new Error(`No folder called “${text.trim()}” in this Google account`), { status: 404 });
     return { id: folder.id, name: folder.name };
   }
 

@@ -72,9 +72,9 @@ function address() {
   const url = new URL(location.href);
   const put = (key, value) => { if (value) url.searchParams.set(key, value); else url.searchParams.delete(key); };
   put('singer', ui.singer);
-  put('playlist', !ui.singer && ui.playlist !== ui.lists[0]?.id && ui.playlist);
+  put('playlist', !ui.singer && shownPlaylist()?.id);
   put('show', ui.filter !== 'all' && ui.filter);
-  put('sort', ui.sort !== 'saved' && ui.sort);
+  put('sort', ui.sort);
   put('search', ui.search.trim());
   return url.href.replace(/([?&]demo)=(?=[&#]|$)/, '$1');
 }
@@ -84,22 +84,35 @@ function saveAddress(state = history.state) {
   history.replaceState(state, '', address());
 }
 
-// Up to version 9 there was one folder and "Other songs".
-if (!store.get('lists', null) && store.get('folder', null)) {
-  const folder = store.get('folder'), other = store.get('otherFolder', null);
-  store.set('lists', [folder, other].filter(Boolean).map(({ id, name }) => ({ id, name })));
-  store.set('home', folder.id);
-  store.set('files', [...store.get('files', []).map((f) => ({ ...f, list: folder.id, folder: folder.name })),
-    ...(other ? store.get('otherFiles', []).map((f) => ({ ...f, list: other.id })) : [])]);
-  store.set('playlist', store.get('playlist', 'main') === 'other' ? other?.id : folder.id);
-  for (const key of ['folder', 'otherFolder', 'otherFiles']) store.set(key, null);
+const firstFolders = demo ? ['Demo songs', 'Demo music'] : config.folders || [];
+const TO_FIND = 'find:'; // starts the id of a folder that's only known by what config.js calls it
+
+// Up to version 9 there was one folder and "Other songs". The old data stays until the new is saved.
+function fromVersion9() {
+  const old = ['folder', 'otherFolder', 'otherFiles'], folder = store.get('folder', null);
+  if (!folder || store.get('lists', null)) return null;
+  if (demo) { for (const key of [...old, 'files', 'playlist']) store.set(key, null); return null; } // its folders are other ones now
+  const others = store.get('otherFiles', []), top = others[0]?.path?.split('/')[0];
+  let other = store.get('otherFolder', null); // version 9 forgot it whenever it couldn't load it
+  if (!other && firstFolders[1]) other = { id: TO_FIND + firstFolders[1], name: top || firstFolders[1] };
+  const lists = [folder, other].filter(Boolean).map(({ id, name }) => ({ id, name }));
+  const files = new Map([...(other ? others.map((f) => ({ list: other.id, ...f })) : []),
+    ...store.get('files', []).map((f) => ({ list: folder.id, folder: folder.name, ...f }))].map((f) => [f.id, f]));
+  const v9 = { lists, home: folder.id, files: [...files.values()] };
+  const shown = { main: folder.id, other: other?.id }, playlist = store.get('playlist', 'main');
+  const saved = store.set('home', v9.home) && store.set('paths', other ? { [other.id]: top || other.name } : {})
+    && store.set('playlist', shown[playlist] || playlist) && store.set('files', v9.files) && store.set('lists', lists);
+  if (saved) for (const key of old) store.set(key, null);
+  return v9;
 }
+const v9 = fromVersion9();
 
 const ui = {
   ...readAddress(),
   sheet: null,                       // 'player' | 'settings' | 'folders' | null
-  lists: store.get('lists', []),     // the chosen folders, { id, name }; each is a playlist
-  files: store.get('files', []),     // the songs in them, see `lib.arrange`
+  lists: v9?.lists || store.get('lists', []), // the chosen folders, { id, name }; each is a playlist
+  files: v9?.files || store.get('files', []), // the songs in them, see `lib.arrange`
+  home: v9?.home || store.get('home', null),  // the folder whose songs are known by file name alone
   sorting: false,                          // a song in the queue is being dragged
   refreshing: false,
   pulled: false,                     // the reload came from pulling the list down
@@ -113,7 +126,6 @@ const ui = {
   queueOpen: false,                  // the player shows the queue instead of the picture
   queueShown: 0,                     // how many songs of it
 };
-const firstFolders = demo ? ['Demo songs', 'Demo music'] : config.folders || [];
 let allTracks = [];  // every song, so the queue can keep playing one playlist while another shows
 let tracks = [];     // the songs of the playlist on screen
 let trackById = new Map();
@@ -130,7 +142,7 @@ function onAuth(kind) {
   if (kind === 'signed-in') {
     log(`Signed in to Google; good until ${time(drive.expiresAt())}`);
     fail(null);
-    if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); runDownloads(); }
+    if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); downloadNew(); runDownloads(); }
   }
   if (kind === 'expired') log('Google sign-in ran out (Drive said 401)');
   render();
@@ -195,9 +207,11 @@ async function source(track, signal) {
   const started = performance.now();
   const blob = await drive.download(track.id, signal);
   log(`Downloaded “${track.title}”: ${lib.megabytes(blob.size)} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
-  if (ui.keep && offline.usable) {
-    offline.keepSong(track, blob).then(() => { kept(track.id); render(); })
-      .catch((error) => log(`Couldn't keep “${track.title}” on this device: ${error.message}`));
+  if (ui.keep && offline.usable && !leftOut.has(track.id)) {
+    saving.add(track.id);
+    save(track, blob, () => saving.has(track.id)).then(render)
+      .catch((error) => log(`Couldn't keep “${track.title}” on this device: ${error.message}`))
+      .finally(() => saving.delete(track.id));
   }
   return blob;
 }
@@ -205,8 +219,9 @@ const player = createPlayer({
   source,
   log,
   onChange: (what) => {
-    if (what === 'time') renderTime();
-    else render();
+    if (what === 'time') { renderTime(); return; }
+    render();
+    if (inUse && !undo && player.current()?.id !== inUse) deleteRemoved();
   },
   onPlayed: (track) => { sync.played(track); log(`Counted a play of “${track.title}”`); },
   artwork: (track) => {
@@ -252,24 +267,45 @@ function showPlaylist() {
 }
 
 // Sorts what was found in Drive into the playlists. A folder in `failed` keeps the songs it had.
-function putInPlaylists(found, failed = new Set()) {
-  const { files, paths } = lib.arrange(found, ui.lists, { home: store.get('home', null), paths: store.get('paths', {}) });
-  store.set('paths', paths);
-  ui.files = ui.lists.flatMap((l) => (failed.has(l.id) ? ui.files : files).filter((f) => f.list === l.id));
+// Unless `sure`, a folder that didn't load may hold another, so the paths aren't settled yet.
+function putInPlaylists(found, failed = new Set(), sure = true) {
+  const known = store.get('paths', {});
+  const { files, paths } = lib.arrange(found, ui.lists, { home: ui.home, paths: known });
+  if (sure) store.set('paths', { ...known, ...Object.fromEntries(ui.lists.filter((l) => !failed.has(l.id)).map((l) => [l.id, paths[l.id]])) });
+  const loaded = files.filter((f) => !failed.has(f.list)), ids = new Set(loaded.map((f) => f.id));
+  const before = ui.files.filter((f) => failed.has(f.list) && !ids.has(f.id));
+  ui.files = ui.lists.flatMap((l) => (failed.has(l.id) ? before : loaded).filter((f) => f.list === l.id));
   store.set('files', ui.files);
   build({ silent: true });
 }
 
 // The first time, the folders come from config.js. Choosing none afterwards is a choice too.
+// Returns what went wrong, if anything.
 async function findFirstFolders() {
-  if (store.get('lists', null)) return;
+  if (v9 || store.get('lists', null)) return null;
   const results = await Promise.allSettled(firstFolders.map((name) => drive.findFolder(name)));
   const problem = results.find((r) => r.reason)?.reason;
   if (problem instanceof SignInNeeded) throw problem;
   ui.lists = results.map((r) => r.value).filter(Boolean);
-  if (results[0]?.value) store.set('home', results[0].value.id);
+  if (results[0]?.value) { ui.home = results[0].value.id; store.set('home', ui.home); }
   if (problem) fail(problem.message);
   else if (ui.lists.length) store.set('lists', ui.lists);
+  return problem;
+}
+
+// Puts the folder that was found in place of the one still to find.
+function foundFolder(old, { id, name }) {
+  const swap = (lists) => (lists.some((l) => l.id === id) ? lists.filter((l) => l.id !== old) : lists.map((l) => (l.id === old ? { id, name } : l)));
+  ui.lists = swap(ui.lists);
+  store.set('lists', ui.lists);
+  if (foldersEls) foldersEls.ticked = swap(foldersEls.ticked);
+  ui.files = ui.files.map((f) => (f.list === old ? { ...f, list: id } : f));
+  store.set('files', ui.files);
+  const { [old]: path, ...paths } = store.get('paths', {});
+  store.set('paths', path ? { [id]: path, ...paths } : paths);
+  if (ui.playlist === old) { ui.playlist = id; store.set('playlist', id); }
+  if (wholeLists.delete(old)) { wholeLists.add(id); saveDownloads(); }
+  build({ silent: true });
 }
 
 async function refresh() {
@@ -278,21 +314,31 @@ async function refresh() {
   const at = ui.sheet === 'settings' ? 'reload' : null; // where a problem shows
   ui.refreshing = true; fail(null); render();
   try {
-    await findFirstFolders();
-    const lists = ui.lists, ids = new Set(lists.map((l) => l.id)), failed = new Map();
+    const failed = new Map(); // folder id → message
+    const missing = await findFirstFolders();
+    let sure = !missing || missing.status === 404; // whether every folder that may hold another one loaded
+    const failedToLoad = (l) => (error) => {
+      if (error instanceof SignInNeeded) throw error;
+      if (error.status !== 404) sure = false;
+      failed.set(l.id, `Couldn’t load “${l.name}”: ${error.status === 404 ? 'it’s no longer in your Drive' : error.message}`);
+      return { folders: [], files: [] };
+    };
+    for (const l of ui.lists.filter((x) => x.id.startsWith(TO_FIND)))
+      await drive.findFolder(l.id.slice(TO_FIND.length)).then((folder) => foundFolder(l.id, folder)).catch(failedToLoad(l));
+    const lists = ui.lists, ids = new Set(lists.map((l) => l.id));
     const [trees] = await Promise.all([
-      Promise.all(lists.map((l) => drive.tree([l], ids).catch((error) => {
-        if (error instanceof SignInNeeded) throw error;
-        failed.set(l.id, `Couldn’t load “${l.name}”: ${error.status === 404 ? 'it’s no longer in your Drive' : error.message}`);
-        return { folders: [], files: [] };
-      }))),
+      Promise.all(lists.filter((l) => !failed.has(l.id)).map((l) => drive.tree([l], ids).catch(failedToLoad(l)))),
       sync.pull().catch((error) => log(`Couldn't read the ${appFolderName} folder: ${error.message}`)),
     ]);
     if (ui.lists !== lists) { ui.refreshing = false; await refresh(); return; } // folders were chosen meanwhile
     if (failed.size) { fail([...failed.values()][0], at); for (const message of failed.values()) log(message); }
     if (failed.size < lists.length || !lists.length) {
       ui.refreshedAt = Date.now();
-      putInPlaylists(lib.together(...trees), failed);
+      const paths = store.get('paths', {}), keep = new Set(failed.keys());
+      if (!sure) for (const l of lists) if (!paths[l.id] && ui.files.some((f) => f.list === l.id)) keep.add(l.id); // its songs' names could change
+      putInPlaylists(lib.together(...trees), keep, sure);
+      found = foldersEls && found ? lib.together(found, ...trees) : null; // what Folders found is older
+      saveAddress();
       await findKept();
       downloadNew();
       log(`Loaded ${lists.map((l) => `${inPlaylist(l.id).length} songs from “${l.name}”`).join(', ')}`);
@@ -724,6 +770,7 @@ function renderSheets() {
   if (ui.sheet === 'folders') renderFolders(els.sheet);
   els.player.hidden = !playerEls;
   els.sheet.hidden = !settingsEls && !foldersEls;
+  els.sheet.setAttribute('aria-modal', String(!(wide.matches && playerEls))); // beside it, the player stays usable
   document.body.classList.toggle('sheet-open', !!ui.sheet);
   els.main.inert = els.bar.inert = !!ui.sheet;
 }
@@ -949,7 +996,9 @@ async function findFolders() {
     let all = await drive.everything();
     const failed = new Set();
     for (const l of ui.lists) { // such as one that was opened from a link
-      if (!all.folders.some((f) => f.id === l.id)) all = lib.together(all, await drive.tree([l]).catch(() => { failed.add(l.id); return { folders: [l], files: [] }; }));
+      if (all.folders.some((f) => f.id === l.id)) continue;
+      const loading = l.id.startsWith(TO_FIND) ? Promise.reject(new Error('not found yet')) : drive.tree([l]);
+      all = lib.together(all, await loading.catch(() => { failed.add(l.id); return { folders: [l], files: [] }; }));
     }
     found = all;
     unread = failed;
@@ -1000,7 +1049,7 @@ function renderFolders(sheet) {
   else if (findProblem) html = `<p class="problem" role="alert">${esc(findProblem)}</p><button data-action="findFolders">Try again</button>`;
   else if (!found) html = `<ol class="loading" aria-hidden="true">${'<li class="folder"><span class="copy"><i></i><i></i></span></li>'.repeat(8)}</ol>`;
   else {
-    const all = lib.folderChoices(found, ticked);
+    const all = lib.folderChoices(found, ticked, id);
     rows = id ? all.filter((r) => r.id === id) : lib.search(all, text);
     rows.sort((a, b) => f.first.has(b.id) - f.first.has(a.id));
     if (!rows.length) {
@@ -1050,20 +1099,30 @@ async function useFolders(ticked) {
   saveDownloads();
   if (current && !trackById.has(current.id)) current.controller.abort();
   await offline.forgetSongs((id) => left.has(id) && !trackById.has(id)).catch((error) => log(`Couldn’t remove downloads: ${error.message}`));
+  for (const id of left) if (!trackById.has(id)) removing.delete(id);
+  saveDownloads();
   await findKept();
   render();
 }
 
 // ---------- Song menu, messages and singers ----------
 let toastTimer = null;
-let undo = null; // what the button in the message does
-function toast(text, onUndo = null) {
-  undo = onUndo;
+let undo = null; // { text, run, left, since } of the message with Undo; `left` is how long it still shows
+function say(text, next, ms) {
   els.toast.textContent = text;
-  if (undo) els.toast.insertAdjacentHTML('beforeend', '<button data-action="undo">Undo</button>');
   els.toast.classList.add('shown');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, undo ? 8000 : 2600);
+  toastTimer = setTimeout(next, ms);
+}
+// Another message only interrupts the one with Undo, which comes back for the rest of its time.
+function toast(text) {
+  if (undo?.since) { undo.left -= Date.now() - undo.since; undo.since = 0; }
+  say(text, undo ? offerUndo : hideToast, 2600);
+}
+function offerUndo() {
+  undo.since = Date.now();
+  say(undo.text, hideToast, Math.max(undo.left, 2000));
+  els.toast.insertAdjacentHTML('beforeend', '<button data-action="undo">Undo</button>');
 }
 
 // An explanation that shows next to its button, on a tap or under a mouse.
@@ -1093,7 +1152,7 @@ function showMenu(label, html, close = 'Cancel') {
 function hideToast() {
   clearTimeout(toastTimer);
   els.toast.classList.remove('shown');
-  if (undo) els.toast.querySelector('button').disabled = true; // out of the keyboard's way too
+  for (const button of els.toast.querySelectorAll('button')) button.disabled = true; // out of the keyboard's way too
   undo = null;
   deleteRemoved();
 }
@@ -1191,7 +1250,7 @@ window.addEventListener('popstate', () => {
   if (then?.()) return;
   els.menu.close();
   hideTip();
-  const at = history.state, searching = !!at?.searching;
+  const at = history.state, searching = !!at?.searching || !!readAddress().search; // an opened link can hold a search
   if (page === (at?.page || 0)) { // the same list, with something opened or closed over it
     ui.sheet = sheetIn(at);
     if (ui.searching && !searching) endSearch();
@@ -1270,7 +1329,7 @@ const actions = {
   },
   toggle() { if (player.state.playing) player.toggle(false); else withDrive(player.current(), () => player.toggle(true)); },
   next() { withDrive(player.peek(1), () => player.next()); },
-  previous() { withDrive(player.audio.currentTime > 3 ? null : player.peek(-1), () => player.previous()); },
+  previous() { if (player.audio.currentTime > 3) player.previous(); else withDrive(player.peek(-1), () => player.previous()); },
   shuffle() { player.setShuffle(!player.state.shuffle); },
   repeat() { player.cycleRepeat(); },
   jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
@@ -1282,7 +1341,7 @@ const actions = {
   findFolders() { findFolders(); },
   closeSheet() { closeSheet(); },
   signIn() { fail(null); withDrive(null, () => render(), 'account'); },
-  signOut() { stopDownloads(allTracks); drive.signOut(); log('Signed out'); render(); },
+  signOut() { queued = []; current?.controller.abort(); drive.signOut(); log('Signed out'); render(); },
   dismiss() { fail(null); renderBanners(); },
   async reload() {
     if ('serviceWorker' in navigator) {
@@ -1295,20 +1354,21 @@ const actions = {
     }
     location.reload();
   },
-  refresh() { withDrive(null, () => refresh()); },
+  refresh() { withDrive(null, () => refresh(), ui.sheet === 'settings' ? 'reload' : null); },
   keep(el) { ui.keep = el.checked; store.set('keep', ui.keep); },
   downloadList() {
     const list = visible().list;
     if (els.download.dataset.state === 'busy') { stopDownloads(list); return; }
     if (els.download.dataset.state !== 'done') { withDrive(null, () => download(list)); return; }
+    offered = list;
     const bytes = list.reduce((sum, t) => sum + t.bytes, 0);
     showMenu('Downloads', `<button data-action="removeList">${icon.remove}<span>Remove downloads${bytes >= 1024 ? ` (${lib.megabytes(bytes)})` : ''}</span></button>`);
   },
-  removeList() { els.menu.close(); removeDownloads(visible().list); },
+  removeList() { els.menu.close(); removeDownloads(offered); },
   download(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) withDrive(null, () => download([t])); },
   stopDownload(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) stopDownloads([t]); },
   removeDownload(el) { els.menu.close(); const t = byId(el.dataset.id); if (t) removeDownloads([t]); },
-  undo() { undo?.(); hideToast(); },
+  undo() { undo?.run(); hideToast(); },
   copyLog() {
     Promise.resolve(navigator.clipboard?.writeText(diag.text()) ?? Promise.reject())
       .then(() => toast('Log copied'), () => toast('Couldn’t copy the log'));
@@ -1322,7 +1382,11 @@ const wholeLists = new Set(store.get('wholeLists', [])); // folder ids
 const leftOut = new Set(store.get('leftOut', []));       // song ids
 const removing = new Set(store.get('removing', []));     // ids of removed songs that Undo can still bring back
 let removingAll = false;  // nothing listed is left, so songs that aren't listed any more go too
-let queued = [];      // { id, asked }, where `asked` means a problem with it is worth a message
+const deleting = new Set(); // ids of the ones being deleted right now
+const saving = new Set();   // ids of songs that are being saved because they play
+let inUse = null;     // a removed song that was playing, so its file goes once another one plays
+let offered = [];     // the songs the menu offers to remove
+let queued = [];      // { id, asked, tries }, where `asked` means a problem with it is worth a message
 let current = null;   // { id, controller } of the one downloading now
 function saveDownloads() {
   store.set('wholeLists', [...wholeLists]);
@@ -1336,11 +1400,19 @@ function kept(id) {
   if (removing.delete(id)) saveDownloads();
   offlineGen++;
 }
+// Saves a song's file, unless by the time it's written it isn't wanted any more.
+async function save(t, blob, wanted) {
+  const still = () => wanted() && trackById.get(t.id)?.modified === t.modified;
+  if (!still()) return;
+  await offline.keepSong(t, blob);
+  if (still()) kept(t.id);
+  else if (!ui.offline.has(t.id) && !removing.has(t.id)) await offline.forgetSongs((id) => id === t.id && !ui.offline.has(id));
+}
 async function findKept() {
   let gen, gone, ids;
   do { // again if a song came or went meanwhile
     gen = offlineGen;
-    gone = [...removing];
+    gone = [...removing, ...deleting];
     ids = await offline.songs(allTracks);
   } while (gen !== offlineGen);
   for (const id of gone) ids.delete(id);
@@ -1375,20 +1447,25 @@ function downloadNew() {
 async function runDownloads() {
   if (current) return;
   while (queued.length && drive.authed() && navigator.onLine !== false) { // signing in or connecting again carries on
-    const { id, asked } = queued[0], t = byId(id);
+    const next = queued[0], { id, asked } = next, t = byId(id);
     if (t && !ui.offline.has(id)) {
-      current = { id, controller: new AbortController() };
+      const controller = new AbortController(), { signal } = controller;
+      current = { id, controller };
       try {
-        const blob = await drive.download(id, current.controller.signal);
-        if (current.controller.signal.aborted) continue;
-        await offline.keepSong(t, blob);
-        kept(id);
+        await save(t, await drive.download(id, signal), () => !signal.aborted);
+        if (signal.aborted) continue;
       } catch (error) {
         if (error.name === 'AbortError') continue;
         if (error instanceof SignInNeeded || navigator.onLine === false) break;
+        const full = error.name === 'QuotaExceededError';
+        if (!full && !error.status && (next.tries = (next.tries || 0) + 1) < 3) { // the connection dropped: again later
+          await new Promise((r) => setTimeout(r, 1000));
+          if (queued.includes(next)) queued = [...queued.filter((q) => q !== next), next];
+          continue;
+        }
         log(`Couldn’t download “${t.title}”: ${error.message}`);
         if (asked) fail(`Couldn’t download “${t.title}”: ${error.message}`);
-        if (!error.status) queued = []; // not about this song, so the others would fail too
+        if (full) queued = []; // the others won't fit either
       } finally {
         current = null;
       }
@@ -1401,6 +1478,7 @@ async function runDownloads() {
 
 // Leaves songs out of the playlists that stay downloaded, or ends that if it's all of one.
 function leaveOut(ids) {
+  for (const id of ids) saving.delete(id);
   for (const list of [...wholeLists]) {
     const songs = inPlaylist(list), rest = songs.some((t) => !ids.has(t.id) && (ui.offline.has(t.id) || isQueued(t.id)));
     if (!rest) wholeLists.delete(list);
@@ -1419,32 +1497,42 @@ function stopDownloads(list) {
 function removeDownloads(list) {
   hideToast();
   const ids = new Set(list.map((t) => t.id).filter((id) => ui.offline.has(id)));
-  const before = [[...wholeLists], [...leftOut]];
+  const whole = [...wholeLists], out = [...leftOut];
   for (const id of ids) { ui.offline.delete(id); removing.add(id); }
+  queued = queued.filter((q) => !ids.has(q.id));
+  if (current && ids.has(current.id)) current.controller.abort();
   offlineGen++;
   removingAll = !ui.offline.size && !queued.length;
   leaveOut(ids);
   render();
-  toast(ids.size > 1 ? 'Downloads removed' : 'Download removed', () => {
-    wholeLists.clear(); before[0].forEach((x) => wholeLists.add(x));
-    leftOut.clear(); before[1].forEach((x) => leftOut.add(x));
-    for (const id of ids) if (removing.has(id)) kept(id);
+  // Undo takes back only what changed here, as other downloads can change meanwhile.
+  const ended = whole.filter((id) => !wholeLists.has(id)), added = [...leftOut].filter((id) => !out.includes(id)), dropped = out.filter((id) => !leftOut.has(id));
+  const run = () => {
+    for (const id of ended) if (ui.lists.some((l) => l.id === id)) wholeLists.add(id);
+    for (const id of added) leftOut.delete(id);
+    for (const id of dropped) if (wholeLists.has(byId(id)?.list) && !ui.offline.has(id) && !isQueued(id)) leftOut.add(id);
+    for (const id of ids) if (removing.has(id) && byId(id)) kept(id);
     removingAll = false;
     saveDownloads();
     render();
-  });
+  };
+  undo = { text: ids.size > 1 ? 'Downloads removed' : 'Download removed', run, left: 8000, since: 0 };
+  offerUndo();
 }
 async function deleteRemoved() {
   if (!removing.size) return;
-  const now = player.current()?.id; // its file may still be in use, so it goes the next time
-  const ids = new Set(removing), all = removingAll;
-  ids.delete(now);
+  const now = player.current()?.id, ids = new Set(removing), all = removingAll;
+  inUse = ids.delete(now) ? now : null;
   removingAll = false;
   try {
-    await offline.forgetSongs((id) => (ids.has(id) ? removing.has(id) : all && id !== now && !ui.offline.has(id) && !removing.has(id)));
-    for (const id of ids) removing.delete(id);
+    await offline.forgetSongs((id) => {
+      if (ids.has(id) && removing.delete(id)) deleting.add(id); // from here on, asking for it again downloads it again
+      return deleting.has(id) || (all && !trackById.has(id));
+    });
+    for (const id of ids) removing.delete(id); // those without a file
     saveDownloads();
   } catch (error) { log(`Couldn’t remove downloads: ${error.message}`); }
+  for (const id of ids) deleting.delete(id);
 }
 
 swipePlayer(els.player, {
@@ -1574,6 +1662,7 @@ if ('serviceWorker' in navigator && !demo) navigator.serviceWorker.register('sw.
 log(`Opened Listen version ${VERSION}${navigator.standalone ? ' from the Home Screen' : ''}`);
 wasAuthed = drive.authed();
 build({ silent: true });
+if (ui.lists.length) saveAddress();
 deleteRemoved(); // what was waiting for Undo when the page closed
 findKept().then(() => {
   render();
