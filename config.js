@@ -4,11 +4,9 @@ window.LISTEN_CONFIG = {
   // accepts sign-ins from the JavaScript origins registered for it, and only its test users can
   // sign in.
   clientId: '224703513900-sap0g4ic1i7htkv6kel72c5hj9qjjt9u.apps.googleusercontent.com',
-  // The Drive folder of MP3s to open first: a name, a link or an ID. Leave it out to be asked.
-  folder: 'Random Covers',
-  // Optional: a second playlist, "Other songs", with everything else in this Drive folder and the
-  // folders inside it. Also a name, a link or an ID.
-  otherSongs: 'Music',
+  // The Drive folders to open first, each a playlist: names, links or IDs. Leave this out to be
+  // asked. Keep the first one first: favorites and plays know its songs by file name alone.
+  folders: ['Random Covers', 'Music'],
   // The private Drive folder this site makes for favorites, plays and logs.
   appFolder: 'Listen app data',
 };

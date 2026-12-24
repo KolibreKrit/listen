@@ -217,10 +217,21 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     audio,
     state,
     current,
-    // Replace the known songs (after a refresh). The queue keeps the songs that still exist.
+    // Replace the known songs (after a refresh). The queue keeps the songs that still exist, and a
+    // song that doesn't stops playing.
     setTracks(tracks, { silent = false } = {}) {
       state.tracks = new Map(tracks.map((t) => [t.id, t]));
+      const was = queue.peek(0);
       queue.keep((id) => state.tracks.has(id));
+      if (was && queue.peek(0) !== was) {
+        attempt++;
+        prefetchGen++;
+        abortExcept(new Set());
+        audio.pause();
+        audio.removeAttribute('src');
+        Object.assign(state, { playing: false, loading: false, problem: null, resumeAt: 0 });
+        awaiting = false;
+      }
       if (!silent) changed(true);
     },
     // Play a list, starting at one of its songs. Songs queued by hand come right after that one.

@@ -1,6 +1,6 @@
 # listen
 
-A lightweight music player for a Google Drive folder of MP3s. It runs entirely in your browser:
+A lightweight music player for MP3s in your Google Drive folders. It runs entirely in your browser:
 it signs in with your Google account, plays straight from Drive, and needs no server or computer
 left awake.
 
@@ -9,13 +9,15 @@ few made-up songs and keeps nothing.
 
 ## What it does
 
-- Lists the MP3s in one Drive folder, with search, sorting (newest, title, singer, most and
-  recently played) and filters (favorites, downloaded, and any statuses a companion tool supplies).
+- Each Drive folder you choose is a playlist, including the folders inside it. Lists have search,
+  sorting (newest, title, singer, most and recently played) and filters (favorites, downloaded, and
+  any statuses a companion tool supplies).
   The address keeps the view, so a reload or a shared link opens the same one. Pull the list down
   to reload it, or use Reload songs in Settings.
-- Optionally, a second playlist, **Other songs**: everything else in a bigger folder and the
-  folders inside it. Tap the playlist's name to switch. New folders show up by themselves. If a
-  folder has the same song as a WAV and as a smaller file, the smaller one is listed.
+- Tap the playlist's name to switch, or to add and remove folders. A folder that isn't listed can
+  be added by its Drive link. If you add a folder that's inside another one you added, its songs
+  move to its own playlist. If a folder has the same song as a WAV and as a smaller file, the
+  smaller one is listed.
 - Play, Shuffle, Previous/Next, repeat, seeking and a queue. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
 - **Play next** and **Add to queue** in each song's ⋯ menu. Queued songs play before the rest of the
@@ -56,17 +58,16 @@ read by you. Setting one up takes about 10 minutes.
 5. In **Audience → Test users**, add the Google account that holds your music. Leave the app in
    **Testing**: then only the test users you list can sign in.
 6. In **Data Access → Add or remove scopes**, add:
-   - `https://www.googleapis.com/auth/drive.readonly`, to read your music folder
+   - `https://www.googleapis.com/auth/drive.readonly`, to read your music folders
    - `https://www.googleapis.com/auth/drive.file`, to save favorites and play counts to a file
      the player creates itself
 7. In **Clients → Create client**, choose **Web application**. Under **Authorized JavaScript
    origins**, add `https://<your-username>.github.io` (exactly that: no path, no trailing slash).
    You need no redirect URIs.
 8. Copy the **Client ID** (it ends in `.apps.googleusercontent.com`) into `config.js`, set
-   `folder` there to the name or link of your music folder (or remove the line to be asked), set
-   or remove `otherSongs` (the bigger folder for the second playlist), and push. If you change
-   `config.js` later, also raise the number in `js/version.js`: phones that have opened the page
-   keep their saved copy until that number goes up.
+   `folders` there to the names or links of your music folders (or remove it to be asked), and
+   push. If you change `config.js` later, also raise the number in `js/version.js`: phones that
+   have opened the page keep their saved copy until that number goes up.
 
 The first time you sign in, Google warns that it hasn't verified the app. That's expected for an
 app in Testing that only you use: choose **Continue**.
@@ -79,7 +80,7 @@ the test users you added in step 5. There is no client secret anywhere in this s
 
 ## Files in your Drive
 
-The player reads your music folder and never changes it. Everything it writes goes in one
+The player reads your music folders and never changes them. Everything it writes goes in one
 folder it creates, "Listen app data" (rename it in `config.js` with `appFolder`):
 
 - `events-<device>.json`: this device's favorites and plays, one numbered event each. Every device
@@ -113,8 +114,9 @@ folder to "Listen app data". The player reads them if they're there:
 }
 ```
 
-- `tracks` is keyed by file name, or for the Other songs playlist by path, such as
-  `Music/Sketches/Loose Thread.mp3`. Events name songs the same way. Every field is optional.
+- `tracks` is keyed by file name for songs directly in the first folder in `config.js`, and by path
+  for all others, such as `Music/Sketches/Loose Thread.mp3`. Events name songs the same way.
+  Every field is optional.
 - `favorite`, `plays` and `last_played` are the baseline. `merged` says, per device, the last
   event number already folded into that baseline, so the player counts only newer events.
 - `status` adds a label to the song and a filter. Its `tone` is `current` (filter only),
