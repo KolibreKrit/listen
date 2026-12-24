@@ -127,8 +127,7 @@ export function sort(tracks, how, heard) {
   return [...tracks].sort(rules[how] || rules.saved);
 }
 
-// Filter chips: All, Favorites, Downloaded, then one per status label the extras file uses. The first
-// three are always there, so the list below doesn't move when a song becomes the first of its kind.
+// Filters: All, Favorites, Downloaded, then one per status label the extras file uses.
 export function filters(tracks, heard, offline) {
   const list = [
     { key: 'all', label: 'All', test: () => true },

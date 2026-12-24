@@ -1,5 +1,5 @@
-// Touch gestures in the full player: swiping it to change song or close it, and dragging songs
-// around in the queue. Knows the elements involved, not what the actions do.
+// Gestures: pulling the song list down to reload it, swiping the full player to change song or
+// close it, and dragging songs around in the queue. Knows the elements involved, not what the actions do.
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // Swipe the song left for the next one and right for the previous one, or pull the player down to
@@ -26,7 +26,7 @@ export function swipePlayer(sheet, { active, next, previous, close }) {
     if (closing || !active() || e.touches.length !== 1 || e.target.closest('input, .grip')) return;
     const { clientX: x, clientY: y } = e.touches[0];
     const atEdge = x < 20 || x > innerWidth - 20; // the browser's own back and forward swipes
-    s = { x, y, dx: 0, dy: 0, axis: null, top: sheet.scrollTop <= 0, side: !atEdge && !!e.target.closest('.now'), trail: [] };
+    s = { x, y, dx: 0, dy: 0, axis: null, top: sheet.scrollTop <= 0 && !(e.target.closest('.queue')?.scrollTop > 0), side: !atEdge && !!e.target.closest('.now'), trail: [] };
     // On the element touched, not the player: a new song can replace it under the finger, and its
     // events no longer reach the player then.
     const at = e.target, stop = new AbortController(), { signal } = stop;
@@ -86,6 +86,33 @@ export function swipePlayer(sheet, { active, next, previous, close }) {
   }
 }
 
+// Pull the page down from its top, as in other phone apps. It follows the finger at half its pace,
+// and lets go by itself; the page keeps showing its spinner for as long as the reload takes.
+export function pullDown(page, { active, pulled }) {
+  const enough = 60;
+  page.addEventListener('touchmove', () => {}, { passive: false }); // as above
+  page.addEventListener('touchstart', (e) => {
+    if (!active() || scrollY > 0 || e.touches.length !== 1 || e.target.closest('input')) return;
+    const { clientX: x, clientY: y } = e.touches[0];
+    const at = e.target, stop = new AbortController(), { signal } = stop;
+    let by = null;
+    const over = () => { stop.abort(); page.style.transform = ''; page.classList.remove('pulling'); };
+    at.addEventListener('touchmove', (m) => {
+      const dx = m.touches[0].clientX - x, dy = m.touches[0].clientY - y;
+      if (by === null) {
+        if (Math.hypot(dx, dy) < 4) return;
+        if (m.touches.length > 1 || dy <= Math.abs(dx)) { stop.abort(); return; }
+        page.classList.add('pulling');
+      }
+      m.preventDefault();
+      by = Math.min(90, Math.max(0, dy / 2));
+      page.style.transform = `translateY(${by}px)`;
+    }, { passive: false, signal });
+    at.addEventListener('touchend', () => { const far = by >= enough; over(); if (far) pulled(); }, { signal });
+    at.addEventListener('touchcancel', over, { signal });
+  }, { passive: true });
+}
+
 // Drag a row by its .grip, or move it with the arrow keys. `move(id, anchor)` gets the id of the
 // song it now follows, or null for the top. Between start() and end() the list must not redraw.
 export function reorder(sheet, { start, end, move }) {
@@ -93,7 +120,7 @@ export function reorder(sheet, { start, end, move }) {
 
   function place() {
     const last = d.rows.length - 1;
-    const dy = Math.max(-d.from * d.h, Math.min((last - d.from) * d.h, d.y - d.startY + sheet.scrollTop - d.startTop));
+    const dy = Math.max(-d.from * d.h, Math.min((last - d.from) * d.h, d.y - d.startY + d.scroller.scrollTop - d.startTop));
     d.to = d.from + Math.round(dy / d.h);
     d.li.style.transform = `translateY(${dy}px)`;
     d.rows.forEach((row, i) => {
@@ -102,13 +129,13 @@ export function reorder(sheet, { start, end, move }) {
       row.style.transform = shift ? `translateY(${shift}px)` : '';
     });
   }
-  // Holding a song near the top or bottom of the screen scrolls the list under it.
+  // Holding a song near the top or bottom of the queue scrolls the list under it.
   function edge() {
     if (!d) return;
-    const room = 90, below = d.y - (innerHeight - room), above = room - d.y;
+    const room = 50, box = d.scroller.getBoundingClientRect(), below = d.y - (box.bottom - room), above = box.top + room - d.y;
     const moved = d.y - d.startY; // only towards the edge the finger went to, not where it picked the song up
     const step = below > 0 && moved > 8 ? Math.min(12, below / 5) : above > 0 && moved < -8 ? -Math.min(12, above / 5) : 0;
-    if (step) { sheet.scrollTop += step; place(); }
+    if (step) { d.scroller.scrollTop += step; place(); }
     d.frame = requestAnimationFrame(edge);
   }
   function finish(commit) {
@@ -129,9 +156,9 @@ export function reorder(sheet, { start, end, move }) {
     if (!grip || d || e.button !== 0) return;
     e.preventDefault();
     grip.setPointerCapture(e.pointerId);
-    const li = grip.closest('li'), list = li.parentElement, rows = [...list.children];
+    const li = grip.closest('li'), list = li.parentElement, rows = [...list.children], scroller = list.closest('.queue');
     const from = rows.indexOf(li);
-    d = { pointer: e.pointerId, li, list, rows, from, to: from, h: li.offsetHeight, y: e.clientY, startY: e.clientY, startTop: sheet.scrollTop };
+    d = { pointer: e.pointerId, li, list, rows, scroller, from, to: from, h: li.offsetHeight, y: e.clientY, startY: e.clientY, startTop: scroller.scrollTop };
     li.classList.add('dragging');
     list.classList.add('sorting');
     start();

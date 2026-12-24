@@ -8,7 +8,7 @@ import { createPlayer } from './player.js';
 import { createLog } from './log.js';
 import { offline } from './offline.js';
 import { icon } from './icons.js';
-import { swipePlayer, reorder } from './gestures.js';
+import { swipePlayer, reorder, pullDown } from './gestures.js';
 import { VERSION } from './version.js';
 import * as lib from './library.js';
 
@@ -22,32 +22,33 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const time = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 const els = {
-  playlists: $('playlists'),
   playAll: $('playAll'),
   shuffleAll: $('shuffleAll'),
-  refresh: $('refresh'),
+  main: document.querySelector('main'),
   settingsBtn: $('settingsBtn'),
   banners: $('banners'),
   search: $('search'),
-  sort: $('sort'),
   start: $('start'),
   controls: $('controls'),
   loading: $('loading'),
-  chips: $('chips'),
+  shown: $('shown'),
   tracks: $('tracks'),
   empty: $('empty'),
   bar: $('bar'),
   barProgress: $('barProgress'),
-  barFaces: $('barFaces'),
+  barArt: $('barArt'),
   barTitle: $('barTitle'),
   barMeta: $('barMeta'),
   barToggle: $('barToggle'),
   barNext: $('barNext'),
   sheet: $('sheet'),
-  mainHead: $('mainHead'),
-  singerHead: $('singerHead'),
-  singerFace: $('singerFace'),
-  singerName: $('singerName'),
+  head: $('head'),
+  singerBack: $('singerBack'),
+  singerArt: $('singerArt'),
+  title: $('title'),
+  searchBtn: $('searchBtn'),
+  filterBtn: $('filterBtn'),
+  searchHead: $('searchHead'),
   menu: $('menu'),
   toast: $('toast'),
   tip: $('tip'),
@@ -90,6 +91,7 @@ const ui = {
   otherFiles: store.get('otherFiles', []),
   sorting: false,                          // a song in the queue is being dragged
   refreshing: false,
+  pulled: false,                     // the reload came from pulling the list down
   refreshedAt: 0,
   error: null,
   errorAt: null,                     // the part of Settings it belongs to: 'account' | 'folder' | 'downloads' | null
@@ -98,7 +100,8 @@ const ui = {
   downloading: null,                 // { key, done, total, stop }
   update: false,
   seeking: false,
-  queueShown: 0,                     // how many songs the player lists under Queue
+  queueOpen: false,                  // the player shows the queue instead of the picture
+  queueShown: 0,                     // how many songs of it
 };
 const otherSongs = demo ? 'Demo music' : config.otherSongs;
 let allTracks = [];  // every song, so the queue can keep playing one playlist while the other shows
@@ -125,7 +128,7 @@ function onAuth(kind) {
 
 // ---------- Pictures ----------
 const pictureUrls = new Map(); // singer → object URL | 'loading' | 'none'
-const initialsCache = new Map(); // singer → precomputed initials face HTML
+const initialsCache = new Map(); // singer → initials HTML
 let picFlushScheduled = false;
 function flushPictures() {
   if (picFlushScheduled) return;
@@ -153,24 +156,25 @@ function picture(singer) {
   return null;
 }
 const hue = (s) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-function initialsFace(singer) {
+function initials(singer) {
   let html = initialsCache.get(singer);
   if (!html) {
     const letters = singer.replace(/[^\p{L}\p{N} ]/gu, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase() || '♪';
-    html = `<span class="face initials" style="--h:${hue(singer)}">${esc(letters)}</span>`;
+    html = `<span class="initials" style="--h:${hue(singer)}">${esc(letters)}</span>`;
     initialsCache.set(singer, html);
   }
   return html;
 }
-function faceItems(track) {
+// The singers' pictures, sharing one square.
+function artItems(track) {
   const singers = track.singers.length ? track.singers.slice(0, 3) : [track.title];
   return singers.map((s) => {
     const url = picture(s);
-    return url ? `<img class="face" src="${esc(url)}" alt="" decoding="async">` : initialsFace(s);
+    return url ? `<img src="${esc(url)}" alt="" decoding="async">` : initials(s);
   }).join('');
 }
-function faces(track, size = '') {
-  return `<span class="faces ${size}" aria-hidden="true">${faceItems(track)}</span>`;
+function art(track) {
+  return `<span class="art" aria-hidden="true">${artItems(track)}</span>`;
 }
 
 // ---------- Player ----------
@@ -225,6 +229,7 @@ function build({ silent = false } = {}) {
 }
 
 const inPlaylist = (key) => allTracks.filter((t) => t.other === (key === 'other'));
+const shownPlaylist = () => (tracks[0]?.other ? 'other' : 'main');
 const playlistName = (key) => (key === 'other' ? 'Other songs' : ui.folder?.name || 'Your folder');
 function showPlaylist() {
   if (ui.singer) {
@@ -263,6 +268,7 @@ async function loadOthers() {
 async function refresh() {
   if (ui.refreshing) return;
   if (!drive.authed()) { render(); return; }
+  const at = ui.sheet === 'settings' ? 'folder' : null; // where a problem shows
   ui.refreshing = true; fail(null); render();
   try {
     if (!ui.folder) {
@@ -281,11 +287,12 @@ async function refresh() {
     log(`Loaded ${ui.files.length} songs from “${ui.folder.name}”${ui.otherFiles.length && ui.otherFolder ? ` and ${ui.otherFiles.length} others from “${ui.otherFolder.name}”` : ''}`);
   } catch (error) {
     if (!(error instanceof SignInNeeded)) {
-      fail(error.status === 404 ? `The folder “${ui.folder?.name}” no longer exists. Choose another in Settings.` : `Couldn’t load your music: ${error.message}`);
+      fail(error.status === 404 ? `The folder “${ui.folder?.name}” no longer exists. Choose another in Settings.` : `Couldn’t load your music: ${error.message}`, at);
       log(ui.error);
     }
   } finally {
     ui.refreshing = false;
+    ui.pulled = false;
     render();
   }
 }
@@ -342,61 +349,44 @@ function redraw(container, html) {
 }
 function render() {
   const view = visible();
-  renderHead(view);
   renderBanners();
   renderStart();
-  renderPlaylists();
+  renderHead(view);
   renderList(view);
   renderBar();
   renderSheet();
   renderTime();
 }
 
-let lastEmptyDisabled = null, lastRefreshing = null;
+let lastEmptyDisabled = null, lastHeadSig = null;
 function renderHead(view = visible()) {
-  renderSingerHead();
   const empty = !view.list.length;
   if (empty !== lastEmptyDisabled) {
     els.playAll.disabled = empty;
     els.shuffleAll.disabled = empty;
     lastEmptyDisabled = empty;
   }
-  if (ui.refreshing !== lastRefreshing) {
-    els.refresh.classList.toggle('spinning', ui.refreshing);
-    lastRefreshing = ui.refreshing;
-  }
-}
+  els.main.classList.toggle('reloading', ui.refreshing && ui.pulled);
 
-let lastSingerSig = null;
-function renderSingerHead() {
   const name = ui.singer;
-  const sig = name ? [name, tracksGen, picGen].join('\0') : '';
-  if (sig === lastSingerSig) return;
-  lastSingerSig = sig;
-  els.singerHead.hidden = !name;
-  els.mainHead.hidden = !!name;
-  if (!name) return;
-  const voices = [...new Set(tracks.flatMap((t) => t.singers).filter((v) => lib.sameSinger(lib.singerName(v), name)))];
-  els.singerFace.innerHTML = faces({ singers: [voices.find((v) => picture(v)) || voices[0] || name], title: name });
-  els.singerName.textContent = name;
-}
-
-let lastPlaylistsSig = null;
-function renderPlaylists() {
-  const keys = ['main', 'other'];
-  const others = allTracks.some((t) => t.other);
-  const loading = !els.loading.hidden && !!otherSongs; // hold its place until the songs are here
-  const sig = ui.singer || !(others || loading) ? '' : others ? keys.map(playlistName).join('\n') : 'loading';
-  if (sig !== lastPlaylistsSig) {
-    lastPlaylistsSig = sig;
-    els.playlists.hidden = !sig;
-    els.playlists.innerHTML = others ? keys.map((k) => `<button data-action="playlist" data-key="${k}"><span class="name">${esc(playlistName(k))}</span></button>`).join('') : '';
-  }
-  const shown = tracks[0]?.other ? 'other' : 'main';
-  for (const btn of els.playlists.children) {
-    const pressed = String(btn.dataset.key === shown);
-    if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
-  }
+  const bare = els.controls.hidden; // nothing to search or filter
+  const several = allTracks.some((t) => t.other);
+  const playlist = several || (ui.folder && !bare) ? playlistName(shownPlaylist()) : 'Listen';
+  const sig = [name, bare, several, playlist, ui.searching, tracksGen, picGen].join('\0');
+  if (sig === lastHeadSig) return;
+  lastHeadSig = sig;
+  els.head.hidden = ui.searching && !bare;
+  els.searchHead.hidden = !els.head.hidden;
+  els.singerBack.hidden = els.singerArt.hidden = !name;
+  els.settingsBtn.hidden = !!name;
+  els.searchBtn.hidden = els.filterBtn.hidden = bare;
+  if (name) {
+    const voices = [...new Set(tracks.flatMap((t) => t.singers).filter((v) => lib.sameSinger(lib.singerName(v), name)))];
+    els.singerArt.innerHTML = art({ singers: [voices.find((v) => picture(v)) || voices[0] || name], title: name });
+    els.title.textContent = name;
+  } else if (several) {
+    els.title.innerHTML = `<button data-action="openPlaylists" aria-haspopup="dialog"><span>${esc(playlist)}</span>${icon.down}</button>`;
+  } else els.title.textContent = playlist;
 }
 
 function banner(tone, text, button = '') {
@@ -420,7 +410,7 @@ function renderBanners() {
 // ---------- Before there are songs ----------
 const googleButton = `<button class="google" data-action="signIn">${icon.google}Sign in with Google</button>`;
 const folderForm = (button) => `<form data-form="folder" class="row"><input name="folder" aria-label="Google Drive folder name or link" placeholder="Google Drive folder name or link" autocomplete="off">${button}</form>`;
-els.loading.innerHTML = '<li class="track"><span class="track-main"><span class="lead"></span><span class="face"></span><span class="copy"><i></i><i></i></span></span></li>'.repeat(8);
+els.loading.innerHTML = '<li class="track"><span class="track-main"><span class="lead"></span><span class="art"></span><span class="copy"><i></i><i></i></span></span></li>'.repeat(8);
 
 function startHtml() {
   if (!drive.configured) return '<p>Google sign-in isn’t set up for this copy of Listen.</p><a class="button primary" href="https://github.com/KolibreKrit/listen#run-your-own-copy" target="_blank" rel="noopener">Set up Google sign-in</a>';
@@ -435,27 +425,22 @@ function renderStart() {
   const html = tracks.length || loading ? '' : startHtml();
   els.loading.hidden = !loading;
   els.controls.hidden = !!html;
-  els.refresh.hidden = !tracks.length && !(drive.authed() && (ui.folder || ui.refreshing));
   if (html === lastStartHtml) return;
   lastStartHtml = html;
   els.start.hidden = !html;
   redraw(els.start, html);
 }
 
-// ---------- Chips & Song List (surgical DOM updates + reusable row pool) ----------
-let chipKeysSig = '';
-function renderChips(all, chosen) {
-  const sig = all.map((f) => `${f.key}\0${f.tone || ''}`).join('\n');
-  if (sig !== chipKeysSig) {
-    chipKeysSig = sig;
-    els.chips.innerHTML = all.map((f) =>
-      `<button class="chip" data-action="filter" data-key="${esc(f.key)}">${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${esc(f.label)}</button>`
-    ).join('');
-  }
-  for (const btn of els.chips.children) {
-    const pressed = String(btn.dataset.key === chosen.key);
-    if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
-  }
+// ---------- Song List (surgical DOM updates + reusable row pool) ----------
+// A filter hides songs, so it says so above the list, where a tap also removes it.
+const filterLabel = (f) => `${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${esc(f.label)}`;
+let lastShownKey = 'all';
+function renderShown(chosen) {
+  if (chosen.key === lastShownKey) return;
+  lastShownKey = chosen.key;
+  els.shown.hidden = chosen.key === 'all';
+  els.shown.innerHTML = filterLabel(chosen) + icon.close;
+  els.shown.setAttribute('aria-label', `Showing ${chosen.label}. Show all songs`);
 }
 
 const rowPool = new Map(); // id → row descriptor
@@ -475,14 +460,16 @@ function leadHtml(current, playing, loading) {
 // A song that matches its source is the ordinary case, so only the other statuses show.
 const statusOf = (t) => (t.status && t.status.tone !== 'current' ? t.status : null);
 
+const rowLabel = (t, pausing, fav) => (pausing ? `Pause ${t.title}` : `Play ${t.title} by ${t.byline}`) + (fav ? ', favorite' : '');
+
 function rowHtml(t, current, playing, loading, fav, kept) {
   const status = statusOf(t);
   return `<li class="track"${current ? ' data-current' : ''}${kept ? ' data-kept' : ''}>
-    <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.byline}`)}">
-      <span class="lead">${leadHtml(current, playing, loading)}</span>${faces(t)}
+    <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(rowLabel(t, current && playing, fav))}">
+      <span class="lead">${leadHtml(current, playing, loading)}</span>${art(t)}
       <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span>${status ? `<span class="status" title="${esc(status.detail || '')}"><span class="dot" data-tone="${esc(status.tone)}"></span>${esc(status.label)}</span>` : ''}</span></span>
+      <span class="fav"${fav ? '' : ' hidden'}>${icon.starFilled}</span>
     </button>
-    <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
     <button class="icon more" data-action="more" data-id="${t.id}" aria-haspopup="dialog" aria-label="More for ${esc(t.title)}">${icon.more}</button>
   </li>`;
 }
@@ -490,9 +477,9 @@ function rowHtml(t, current, playing, loading, fav, kept) {
 function indexRow(li, t, current, playing, loading, fav, kept) {
   const mainBtn = li.firstElementChild;
   const leadEl = mainBtn.firstElementChild;
-  const facesEl = leadEl.nextElementSibling;
-  const starBtn = li.lastElementChild.previousElementSibling;
-  const row = { li, t, mainBtn, leadEl, facesEl, starBtn, current, playing, loading, fav, kept, picVer: picGen };
+  const artEl = leadEl.nextElementSibling;
+  const favEl = mainBtn.lastElementChild;
+  const row = { li, t, mainBtn, leadEl, artEl, favEl, current, playing, loading, fav, kept, picVer: picGen };
   rowPool.set(t.id, row);
   return row;
 }
@@ -512,9 +499,7 @@ function patchRowPlayState(row, current, playing, loading) {
   if (lead !== leadHtml(row.current, row.playing, row.loading)) row.leadEl.innerHTML = lead;
   const wasPlaying = row.current && row.playing;
   const isPlaying = current && playing;
-  if (wasPlaying !== isPlaying) {
-    row.mainBtn.setAttribute('aria-label', isPlaying ? `Pause ${row.t.title}` : `Play ${row.t.title} by ${row.t.byline}`);
-  }
+  if (wasPlaying !== isPlaying) row.mainBtn.setAttribute('aria-label', rowLabel(row.t, isPlaying, row.fav));
   row.current = current;
   row.playing = playing;
   row.loading = loading;
@@ -523,9 +508,8 @@ function patchRowPlayState(row, current, playing, loading) {
 function patchRowFav(row, fav) {
   if (row.fav === fav) return;
   row.fav = fav;
-  row.starBtn.setAttribute('aria-pressed', String(fav));
-  row.starBtn.setAttribute('aria-label', fav ? `Remove ${row.t.title} from favorites` : `Add ${row.t.title} to favorites`);
-  row.starBtn.innerHTML = fav ? icon.starFilled : icon.star;
+  row.favEl.hidden = !fav;
+  row.mainBtn.setAttribute('aria-label', rowLabel(row.t, row.current && row.playing, fav));
 }
 
 function patchRowKept(row, kept) {
@@ -534,13 +518,13 @@ function patchRowKept(row, kept) {
   row.li.toggleAttribute('data-kept', kept); // with no connection, the others are dimmed
 }
 
-function patchRowFaces(row) {
+function patchRowArt(row) {
   if (row.picVer === picGen) return;
   row.picVer = picGen;
-  rowTemplate.innerHTML = faces(row.t);
-  const nextFaces = rowTemplate.content.firstElementChild;
-  row.facesEl.replaceWith(nextFaces);
-  row.facesEl = nextFaces;
+  rowTemplate.innerHTML = art(row.t);
+  const next = rowTemplate.content.firstElementChild;
+  row.artEl.replaceWith(next);
+  row.artEl = next;
 }
 
 function sameIds(list) {
@@ -551,8 +535,8 @@ function sameIds(list) {
 
 let lastEmptyHidden = null, lastEmptyText = '';
 function renderList(view = visible()) {
-  const { all, chosen, list } = view;
-  renderChips(all, chosen);
+  const { chosen, list } = view;
+  renderShown(chosen);
 
   const heard = sync.heard();
   const heardGen = sync.version();
@@ -595,7 +579,7 @@ function renderList(view = visible()) {
     if (picGen !== lastListPicGen) {
       for (let i = 0; i < list.length; i++) {
         const row = rowPool.get(list[i].id);
-        if (row) patchRowFaces(row);
+        if (row) patchRowArt(row);
       }
       lastListPicGen = picGen;
     }
@@ -633,7 +617,7 @@ function renderList(view = visible()) {
         patchRowPlayState(row, isCur, playing, loading);
         patchRowFav(row, fav);
         patchRowKept(row, kept);
-        patchRowFaces(row);
+        patchRowArt(row);
       }
       frag.appendChild(row.li);
     }
@@ -654,7 +638,7 @@ function renderList(view = visible()) {
 }
 
 // ---------- Bottom Bar ----------
-const lastBar = { shown: null, id: null, title: null, meta: null, problem: null, facesKey: null, playing: null };
+const lastBar = { shown: null, id: null, title: null, meta: null, problem: null, artKey: null, playing: null };
 function renderBar() {
   const t = player.current();
   const shown = !!t;
@@ -670,8 +654,8 @@ function renderBar() {
   if (t.title !== lastBar.title) { els.barTitle.textContent = t.title; lastBar.title = t.title; }
   if (meta !== lastBar.meta) { els.barMeta.textContent = meta; lastBar.meta = meta; }
   if (isProblem !== lastBar.problem) { els.barMeta.classList.toggle('problem', isProblem); lastBar.problem = isProblem; }
-  const facesKey = `${t.id}:${picGen}`;
-  if (facesKey !== lastBar.facesKey) { els.barFaces.innerHTML = faces(t); lastBar.facesKey = facesKey; }
+  const artKey = `${t.id}:${picGen}`;
+  if (artKey !== lastBar.artKey) { els.barArt.innerHTML = art(t); lastBar.artKey = artKey; }
   if (player.state.playing !== lastBar.playing) {
     els.barToggle.innerHTML = player.state.playing ? icon.pause : icon.play;
     els.barToggle.setAttribute('aria-label', player.state.playing ? 'Pause' : 'Play');
@@ -732,23 +716,31 @@ function mountPlayerSheet(sheet) {
   settingsEls = null;
   sheet.innerHTML = `<div class="sheet-body player-sheet">
     <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button></div>
-    <div class="now"><span class="faces large" aria-hidden="true"></span>
+    <div class="song-side">
+    <div class="now"><div class="now-art"><span class="art" aria-hidden="true"></span></div>
       <div class="now-copy"><h2></h2><p class="now-artist"></p><p class="now-status" hidden></p></div>
-      <button class="icon star big" data-action="favorite"></button>
+      <button class="icon star" data-action="favorite"></button>
     </div>
+    <section class="queue" aria-label="Queue"><ol class="up-next"></ol><button data-action="moreQueue">Show more</button><p class="empty">The queue is empty</p></section>
+    </div>
+    <div class="control-side">
     <p class="problem" hidden></p>
-    <div class="seek-row"><span id="timeAt" class="time">0:00</span><input id="seek" type="range" min="0" step="0.1" aria-label="Position"><span id="timeLeft" class="time">–:––</span></div>
+    <div class="seek-row"><input id="seek" type="range" min="0" step="0.1" aria-label="Position"><span id="timeAt" class="time">0:00</span><span id="timeLeft" class="time">–:––</span></div>
     <div class="controls">
-      <button class="icon" id="shuffleBtn" data-action="shuffle" aria-label="Shuffle">${icon.shuffle}</button>
       <button class="icon big" data-action="previous" aria-label="Previous">${icon.previous}</button>
       <button class="icon huge primary" id="sheetToggle" data-action="toggle"></button>
       <button class="icon big" data-action="next" aria-label="Next">${icon.next}</button>
+    </div>
+    <div class="modes">
+      <button class="icon" id="shuffleBtn" data-action="shuffle" aria-label="Shuffle">${icon.shuffle}</button>
+      <button class="icon" id="queueBtn" data-action="queue" aria-label="Queue">${icon.queue}</button>
       <button class="icon" id="repeatBtn" data-action="repeat"></button>
     </div>
-    <section class="queue" hidden><h3>Queue</h3><ol class="up-next"></ol><button data-action="moreQueue">Show more</button></section>
+    </div>
   </div>`;
   playerEls = {
-    nowFaces: sheet.querySelector('.now .faces'),
+    body: sheet.firstElementChild,
+    art: sheet.querySelector('.now .art'),
     title: sheet.querySelector('.now h2'),
     artist: sheet.querySelector('.now-artist'),
     status: sheet.querySelector('.now-status'),
@@ -760,7 +752,9 @@ function mountPlayerSheet(sheet) {
     shuffleBtn: $('shuffleBtn'),
     toggleBtn: $('sheetToggle'),
     repeatBtn: $('repeatBtn'),
+    queueBtn: $('queueBtn'),
     queue: sheet.querySelector('.queue'),
+    queueEmpty: sheet.querySelector('.queue .empty'),
     queueList: sheet.querySelector('.up-next'),
     queueMore: sheet.querySelector('[data-action="moreQueue"]'),
     last: {},
@@ -774,6 +768,10 @@ function mountPlayerSheet(sheet) {
     seek.style.setProperty('--at', `${(seek.value / (seek.max || 1)) * 100}%`);
   });
   seek.addEventListener('change', () => { player.seek(+seek.value); ui.seeking = false; });
+  // A row slides left to uncover Remove, and only one at a time.
+  playerEls.queueList.addEventListener('scroll', (e) => {
+    for (const li of playerEls.queueList.children) if (li !== e.target && li.scrollLeft) li.scrollLeft = 0;
+  }, { capture: true, passive: true });
   lastAtText = ''; lastDurText = ''; lastMax = -1;
 }
 
@@ -784,9 +782,9 @@ function artistHtml(t) {
 }
 
 function upNextRow(u) {
-  return `<li data-id="${u.id}"><button class="up-main" data-action="jump" data-id="${u.id}" aria-label="Play ${esc(u.title)} by ${esc(u.byline)}"><span class="lead">${icon.play}</span>${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta"><span class="artist">${esc(u.byline)}</span></span></span></button>
-    <button class="icon" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from the queue">${icon.close}</button>
-    <button class="icon grip" aria-label="Move ${esc(u.title)}: drag, or use the up and down arrow keys">${icon.grip}</button></li>`;
+  return `<li data-id="${u.id}"><button class="up-main" data-action="jump" data-id="${u.id}" aria-label="Play ${esc(u.title)} by ${esc(u.byline)}"><span class="lead">${icon.play}</span>${art(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta"><span class="artist">${esc(u.byline)}</span></span></span></button>
+    <button class="icon grip" aria-label="Move ${esc(u.title)}: drag, or use the up and down arrow keys">${icon.grip}</button>
+    <button class="remove" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from the queue">${icon.close}<span>Remove</span></button></li>`;
 }
 
 function renderPlayerSheet(sheet) {
@@ -799,8 +797,15 @@ function renderPlayerSheet(sheet) {
   const heard = sync.heard().get(t.name);
   const fav = !!heard?.favorite;
 
-  const facesKey = `${t.id}:${picGen}`;
-  if (last.facesKey !== facesKey) { p.nowFaces.innerHTML = faceItems(t); last.facesKey = facesKey; }
+  const artKey = `${t.id}:${picGen}`;
+  if (last.artKey !== artKey) { p.art.innerHTML = artItems(t); last.artKey = artKey; }
+
+  if (last.queueOpen !== ui.queueOpen) {
+    last.queueOpen = ui.queueOpen;
+    p.body.classList.toggle('show-queue', ui.queueOpen);
+    p.queueBtn.setAttribute('aria-pressed', String(ui.queueOpen));
+    p.queue.scrollTop = 0;
+  }
 
   if (last.trackId !== t.id || last.title !== t.title) { p.title.textContent = t.title; last.title = t.title; }
   if (last.trackId !== t.id || last.artist !== t.byline) { p.artist.innerHTML = artistHtml(t); last.artist = t.byline; }
@@ -858,7 +863,7 @@ function renderPlayerSheet(sheet) {
   const upNextKey = `${picGen}|${more}|${upNext.map((u) => u.id).join(',')}`;
   if (last.upNextKey !== upNextKey) {
     last.upNextKey = upNextKey;
-    p.queue.hidden = !upNext.length;
+    p.queueEmpty.hidden = !!upNext.length;
     p.queueList.innerHTML = upNext.map(upNextRow).join('');
     p.queueMore.hidden = !more;
   }
@@ -876,6 +881,7 @@ function mountSettings(sheet) {
     </section>
     <section><h3>Music folder${tipButton('the music folder')}</h3>
       ${folderForm('<button disabled>Change folder</button>')}
+      <div class="stack"><button data-action="refresh">Reload songs</button></div>
       <p class="problem" data-at="folder" role="alert" hidden></p>
     </section>` : ''}
     ${offline.usable ? `<section><h3>Downloads</h3>
@@ -893,6 +899,7 @@ function mountSettings(sheet) {
     account: sheet.querySelector('.set-account'),
     folder: sheet.querySelector('input[name="folder"]'),
     folderTip,
+    reload: sheet.querySelector('[data-action="refresh"]'),
     keepCheck: sheet.querySelector('input[data-action="keep"]'),
     downloads: sheet.querySelector('.set-downloads'),
     problems: sheet.querySelectorAll('.problem'),
@@ -919,6 +926,8 @@ function renderSettings(sheet) {
 
     const folder = ui.folder?.name || '';
     if (last.folder !== folder) { s.folder.value = folder; last.folder = folder; folderEdited(); }
+    s.reload.disabled = ui.refreshing || !ui.folder;
+    s.reload.textContent = ui.refreshing ? 'Reloading songs' : 'Reload songs';
     s.folderTip.dataset.tip = 'Any Google Drive folder of MP3s works.'
       + (allTracks.some((t) => t.other) && ui.otherFolder ? ` ${playlistName('other')} are the rest of “${ui.otherFolder.name}”.` : '');
   }
@@ -976,16 +985,37 @@ document.addEventListener('pointerover', (e) => {
 });
 els.sheet.addEventListener('scroll', hideTip, { passive: true });
 
+function showMenu(label, html, close = 'Cancel') {
+  els.menu.setAttribute('aria-label', label);
+  els.menu.innerHTML = `${html}<button class="menu-cancel" data-action="closeMenu">${close}</button>`;
+  els.menu.showModal();
+}
 function openMenu(t) {
   const item = (action, svg, label, extra = '') => `<button data-action="${action}" data-id="${t.id}" ${extra}>${svg}<span>${esc(label)}</span></button>`;
   const more = (name) => allTracks.some((x) => x !== t && x.people.some((p) => lib.sameSinger(p, name)));
   const people = t.people.filter((name) => more(name) && !(ui.singer && lib.sameSinger(name, ui.singer)));
-  els.menu.innerHTML = `<div class="menu-head">${faces(t)}<span class="copy"><span id="menuTitle" class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span></span></span></div>
+  const fav = !!sync.heard().get(t.name)?.favorite;
+  showMenu(t.title, `<div class="menu-head">${art(t)}<span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span></span></span></div>
+    ${item('favorite', fav ? icon.starFilled : icon.star, fav ? 'Remove from favorites' : 'Add to favorites')}
     ${item('playNext', icon.playNext, 'Play next')}
     ${item('addToQueue', icon.queueAdd, 'Add to queue')}
-    ${people.map((name) => item('singer', icon.singer, `All songs by ${name}`, `data-singer="${esc(name)}"`)).join('')}
-    <button class="menu-cancel" data-action="closeMenu">Cancel</button>`;
-  els.menu.showModal();
+    ${people.map((name) => item('singer', icon.singer, `All songs by ${name}`, `data-singer="${esc(name)}"`)).join('')}`);
+}
+function openPlaylists() {
+  const now = shownPlaylist();
+  showMenu('Playlist', ['main', 'other'].map((key) => `<button data-action="playlist" data-key="${key}" aria-current="${key === now}"><span>${esc(playlistName(key))}</span>${key === now ? icon.check : ''}</button>`).join(''));
+}
+// Filters and sorting apply at once, so the list behind shows the result.
+function openFilters() {
+  const { all, chosen } = visible();
+  const chip = (action, key, label, on) => `<button class="chip" data-action="${action}" data-key="${esc(key)}" aria-pressed="${on}">${label}</button>`;
+  const group = (label, chips) => `<div role="group" aria-label="${label}"><h3>${label}</h3><div class="chips">${chips}</div></div>`;
+  showMenu('Filter and sort',
+    group('Show', all.map((f) => chip('filter', f.key, filterLabel(f), f === chosen)).join(''))
+    + group('Sort by', lib.SORTS.map(([key, label]) => chip('sort', key, label, key === ui.sort)).join('')), 'Done');
+}
+function choose(el) {
+  for (const chip of el.closest('.chips')?.children || []) chip.setAttribute('aria-pressed', String(chip === el));
 }
 
 function enqueue(id, next) {
@@ -1002,7 +1032,7 @@ function enqueue(id, next) {
 function showView(view, top = 0) {
   Object.assign(ui, view);
   els.search.value = ui.search;
-  els.sort.value = ui.sort;
+  ui.searching = !!ui.search;
   showPlaylist();
   render();
   scrollTo(0, top);
@@ -1022,6 +1052,7 @@ const actions = {
   playNext(el) { enqueue(el.dataset.id, true); },
   addToQueue(el) { enqueue(el.dataset.id, false); },
   dequeue(el) { player.dequeue(el.dataset.id); },
+  queue() { ui.queueOpen = !ui.queueOpen; renderSheet(); },
   moreQueue() { ui.queueShown += 50; renderSheet(); },
   singer(el) {
     const name = el.dataset.singer;
@@ -1038,12 +1069,16 @@ const actions = {
     showView({ singer: null, search: '', filter: 'all' }); // opened from a link: there's no list to go back to
     saveAddress();
   },
+  openPlaylists() { openPlaylists(); },
   playlist(el) {
+    els.menu.close();
+    if (el.dataset.key === shownPlaylist()) return;
     ui.playlist = el.dataset.key;
     store.set('playlist', ui.playlist);
     ui.filter = 'all'; // the other playlist may not have the chosen filter
     showPlaylist();
     render();
+    scrollTo(0, 0);
     saveAddress();
   },
   play(el) {
@@ -1054,10 +1089,15 @@ const actions = {
     withDrive(t, () => player.playList(ids, t.id));
   },
   favorite(el) {
+    els.menu.close();
     const t = byId(el.dataset.id);
     if (t) sync.favorite(t, !sync.heard().get(t.name)?.favorite);
   },
-  filter(el) { ui.filter = ui.filter === el.dataset.key && el.dataset.key !== 'all' ? 'all' : el.dataset.key; renderView(); saveAddress(); },
+  openFilters() { openFilters(); },
+  filter(el) { choose(el); ui.filter = el.dataset.key; renderView(); saveAddress(); },
+  sort(el) { choose(el); ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView(); saveAddress(); },
+  openSearch() { ui.searching = true; renderHead(); els.search.focus(); }, // inside the tap, so the keyboard opens
+  closeSearch() { els.search.value = ''; ui.searching = false; searchFor(''); els.searchBtn.focus(); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
   shuffleAll() {
     const ids = visible().list.map((t) => t.id);
@@ -1070,7 +1110,7 @@ const actions = {
   shuffle() { player.setShuffle(!player.state.shuffle); },
   repeat() { player.cycleRepeat(); },
   jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
-  openPlayer() { ui.sheet = 'player'; renderSheet(); renderTime(); },
+  openPlayer() { ui.sheet = 'player'; ui.queueOpen = false; renderSheet(); renderTime(); },
   openSettings() { ui.sheet = 'settings'; renderSheet(); },
   closeSheet() { ui.sheet = null; renderSheet(); },
   signIn() { fail(null); withDrive(null, () => render(), 'account'); },
@@ -1146,6 +1186,10 @@ reorder(els.sheet, {
   end: () => { ui.sorting = false; renderSheet(); },
   move: (id, anchor) => player.moveAfter(id, anchor),
 });
+pullDown(els.main, {
+  active: () => !ui.sheet && !els.menu.open && !ui.refreshing && !!tracks.length,
+  pulled: () => withDrive(null, () => { ui.pulled = true; refresh(); }),
+});
 els.menu.addEventListener('click', (event) => { if (event.target === els.menu) els.menu.close(); }); // a tap outside it
 
 document.addEventListener('click', (event) => {
@@ -1190,16 +1234,16 @@ function searchFor(text) {
   addressTimer = setTimeout(saveAddress, 300); // Safari limits how often a page may change its address
 }
 els.search.value = ui.search;
+ui.searching = !!ui.search;
 els.search.addEventListener('input', (e) => searchFor(e.target.value));
-els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; searchFor(''); } });
-els.sort.innerHTML = lib.SORTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
-els.sort.value = ui.sort;
-els.sort.addEventListener('change', (e) => { ui.sort = e.target.value; store.set('sort', ui.sort); renderView(); saveAddress(); });
+els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') actions.closeSearch(); });
 els.playAll.innerHTML = `${icon.play}<span>Play</span>`;
 els.shuffleAll.innerHTML = `${icon.shuffle}<span>Shuffle</span>`;
 els.settingsBtn.innerHTML = icon.settings;
-$('singerBack').innerHTML = icon.back;
-els.refresh.innerHTML = icon.refresh;
+els.singerBack.innerHTML = icon.back;
+els.searchBtn.innerHTML = icon.search;
+els.filterBtn.innerHTML = icon.filter;
+$('searchClose').innerHTML = icon.close;
 els.barNext.innerHTML = icon.next;
 document.querySelector('.search-icon').innerHTML = icon.search;
 document.addEventListener('keydown', (e) => {
