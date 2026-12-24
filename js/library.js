@@ -58,8 +58,9 @@ export function arrange({ folders, files }, lists, { home, paths }) {
 }
 
 // The folders to choose from, most songs first: those with songs right inside them, and those that
-// bring several such folders together. Songs in a chosen folder don't count for the one around it.
-export function folderChoices({ folders, files }, chosen) {
+// bring several such folders together, and the one `asked` for by link. Songs in a chosen folder don't
+// count for the one around it.
+export function folderChoices({ folders, files }, chosen, asked) {
   const known = new Map(folders.map((f) => [f.id, { ...f, own: [], inside: [] }]));
   const above = (f) => known.get(f.parents?.find((id) => known.has(id)));
   for (const f of files) above(f)?.own.push(f);
@@ -70,7 +71,7 @@ export function folderChoices({ folders, files }, chosen) {
   return [...known.values()].map((f) => {
     const all = count(f, nothing).songs, { songs, places } = count(f, chosen), parent = above(f);
     const several = f.inside.filter((x) => count(x, nothing).songs).length > 1;
-    if (!chosen.has(f.id) && !f.own && !several) return null;
+    if (!chosen.has(f.id) && !f.own && !several && !(f.id === asked && all)) return null;
     const where = f.inside.length && places && !(places === 1 && f.own) ? ` in ${places} folder${places === 1 ? '' : 's'}`
       : parent ? ` in ${parent.name}` : f.ownedByMe === false ? ', shared with you' : '';
     const about = songs ? `${songs} song${songs === 1 ? '' : 's'}${where}` : all ? 'No other songs' : 'No songs';

@@ -30,7 +30,8 @@ few made-up songs and keeps nothing.
 - Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
   one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
 - Gets the next two songs ready ahead of time and, unless you turn it off, downloads each song
-  as it plays. Downloaded songs play with no connection and no sign-in.
+  as it plays. Downloaded songs play with no connection and no sign-in. A song you removed from a
+  playlist you downloaded whole stays out until you download it again.
 - The button beside Shuffle downloads the songs the list shows: a playlist, a singer, your favorites
   or a search. Tap it again to stop, or afterwards to remove the downloads. One song's ⋯ menu does
   the same for that song. A playlist you download whole stays that way: songs new to its folder

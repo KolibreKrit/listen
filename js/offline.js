@@ -1,5 +1,6 @@
 // Songs and pictures kept on this device in Cache Storage, so they play with no network or sign-in.
-const AUDIO = 'listen-audio-v1';
+import { audioCache as AUDIO } from './store.js';
+
 const PICTURES = 'listen-pictures-v1';
 const base = new URL('./', location.href).href;
 const key = (kind, id, version) => `${base}__${kind}/${id}?v=${encodeURIComponent(version || '')}`;
