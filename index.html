@@ -34,20 +34,24 @@
 </head>
 <body>
   <main>
-    <header id="singerHead" class="head singer-head" hidden>
+    <div id="pull" class="pull" aria-hidden="true"><span class="spinner"></span></div>
+    <header id="head" class="head">
       <button id="singerBack" class="icon" data-action="closeSinger" aria-label="Back to all songs"></button>
-      <span id="singerFace"></span>
-      <h1 id="singerName"></h1>
-    </header>
-    <header id="mainHead" class="head">
-      <h1>Listen</h1>
-      <button id="refresh" class="icon" data-action="refresh" aria-label="Reload the song list"></button>
+      <span id="singerArt"></span>
+      <h1 id="title">Listen</h1>
+      <button id="searchBtn" class="icon" data-action="openSearch" aria-label="Search"></button>
+      <button id="filterBtn" class="icon" data-action="openFilters" aria-haspopup="dialog" aria-label="Filter and sort"></button>
       <button id="settingsBtn" class="icon" data-action="openSettings" aria-label="Settings"></button>
+    </header>
+    <header id="searchHead" class="head" hidden>
+      <label class="search">
+        <span class="search-icon"></span>
+        <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search">
+      </label>
+      <button id="searchClose" class="icon" data-action="closeSearch" aria-label="Close search"></button>
     </header>
 
     <div id="banners" class="banners" aria-live="polite"></div>
-
-    <div id="playlists" class="playlists" role="group" aria-label="Playlist" hidden></div>
 
     <div id="start" class="start" hidden></div>
 
@@ -56,15 +60,7 @@
         <button id="playAll" class="primary" data-action="playAll" disabled></button>
         <button id="shuffleAll" data-action="shuffleAll" disabled></button>
       </div>
-
-      <div class="tools">
-        <label class="search">
-          <span class="search-icon"></span>
-          <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search">
-        </label>
-        <select id="sort" aria-label="Sort"></select>
-      </div>
-      <div id="chips" class="chips" role="group" aria-label="Show"></div>
+      <button id="shown" class="chip" data-action="filter" data-key="all" hidden></button>
     </div>
 
     <ol id="loading" class="tracks" aria-hidden="true" hidden></ol>
@@ -75,7 +71,7 @@
   <div id="bar" class="bar" hidden>
     <div class="bar-progress"><div id="barProgress"></div></div>
     <button class="bar-main" data-action="openPlayer" aria-label="Open the player">
-      <span id="barFaces"></span>
+      <span id="barArt"></span>
       <span class="copy"><span id="barTitle" class="title"></span><span id="barMeta" class="meta"></span></span>
     </button>
     <button id="barToggle" class="icon big" data-action="toggle" aria-label="Play"></button>
@@ -83,7 +79,7 @@
   </div>
 
   <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
-  <dialog id="menu" class="menu" aria-labelledby="menuTitle"></dialog>
+  <dialog id="menu" class="menu"></dialog>
   <div id="toast" class="toast" role="status"></div>
   <div id="tip" class="tip" role="status" hidden></div>
 </body>

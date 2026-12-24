@@ -11,15 +11,17 @@ few made-up songs and keeps nothing.
 
 - Lists the MP3s in one Drive folder, with search, sorting (newest, title, singer, most and
   recently played) and filters (favorites, downloaded, and any statuses a companion tool supplies).
-  The address keeps the view, so a reload or a shared link opens the same one.
+  The address keeps the view, so a reload or a shared link opens the same one. Pull the list down
+  to reload it, or use Reload songs in Settings.
 - Optionally, a second playlist, **Other songs**: everything else in a bigger folder and the
-  folders inside it. New folders show up by themselves. If a folder has the same song as a WAV and
+  folders inside it. Tap the playlist's name to switch. New folders show up by themselves. If a folder has the same song as a WAV and
   as a smaller file, the smaller one is listed.
 - Play, Shuffle, Previous/Next, repeat, seeking and a queue. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
 - **Play next** and **Add to queue** in each song's ⋯ menu. Queued songs play before the rest of the
-  list, even if you start a different song meanwhile. In the queue you can drag songs into another
-  order or remove them.
+  list, even if you start a different song meanwhile. The full player has a button that shows the
+  queue, where you can drag songs into another order and swipe one left to remove it (with a mouse,
+  use the X on its row).
 - In the full player, swipe left or right to change song and pull down to close it.
 - Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
   one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
@@ -109,7 +111,7 @@ folder to "Listen app data". The player reads them if they're there:
   `Music/Sketches/Loose Thread.mp3`. Events name songs the same way. Every field is optional.
 - `favorite`, `plays` and `last_played` are the baseline. `merged` says, per device, the last
   event number already folded into that baseline, so the player counts only newer events.
-- `status` adds a label to the song and a filter chip. Its `tone` is `current` (filter chip only),
+- `status` adds a label to the song and a filter. Its `tone` is `current` (filter only),
   `bounce`, `unknown` or `missing`.
 - `pictures` maps a singer to a file in the `pictures` folder.
 
