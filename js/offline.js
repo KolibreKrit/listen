@@ -36,12 +36,13 @@ export const offline = {
       if (request.url !== target && request.url.includes(`/__audio/${track.id}?`)) await cache.delete(request); // older versions
     await cache.put(target, new Response(blob, { headers: { 'Content-Type': blob.type || 'audio/mpeg' } }));
   },
-  async forgetSongs(keepIds = new Set()) {
+  // Deletes the songs whose id passes the test, checked again for each one as its turn comes.
+  async forgetSongs(test) {
     if (!usable) return;
     const cache = await open(AUDIO);
     for (const request of await cache.keys()) {
       const id = new URL(request.url).pathname.split('/').pop();
-      if (!keepIds.has(id)) await cache.delete(request);
+      if (test(id)) await cache.delete(request);
     }
   },
   async picture(id, version) {
