@@ -26,6 +26,8 @@ export const icon = {
   downloaded: svg('<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><path d="M12 7v9M8 12.5l4 4 4-4" stroke="var(--accent-text)"/>'),
   downloading: svg('<circle cx="12" cy="12" r="10" opacity="0.25"/><circle cx="12" cy="12" r="10" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100" stroke-linecap="butt" transform="rotate(-90 12 12)"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/>'),
   remove: svg('<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>'),
+  folder: svg('<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2.5 3h8A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/>'),
+  add: svg('<path d="M12 5v14M5 12h14"/>'),
   filter: svg('<path d="M4 7h16M7 12h10M10 17h4"/>'),
   check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
   info: svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/>'),

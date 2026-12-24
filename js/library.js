@@ -28,6 +28,56 @@ export function withoutSpareWavs(files) {
   return files.filter((f) => !isWav(f) || !smaller.has(stem(f)));
 }
 
+// ---------- Folders ----------
+// `found` is what Drive has: { folders: [{ id, name, parents }], files }.
+export function together(...parts) {
+  const unique = (key) => {
+    const byId = new Map();
+    for (const part of parts) for (const x of part[key]) byId.set(x.id, { ...byId.get(x.id), ...x });
+    return [...byId.values()];
+  };
+  return { folders: unique('folders'), files: unique('files') };
+}
+
+// Puts each song in its playlist. A playlist is a chosen folder and everything inside it, except
+// what's in another chosen folder. Favorites and plays know a song by its path, or by its file name
+// right inside the `home` folder. `paths` keeps the path each folder was first chosen with, so a
+// song's path doesn't depend on what else is chosen.
+export function arrange({ folders, files }, lists, { home, paths }) {
+  const known = new Map([...lists, ...folders].map((f) => [f.id, f]));
+  const chosen = new Set(lists.map((l) => l.id));
+  const above = (f) => known.get(f.parents?.find((id) => known.has(id)));
+  const listOf = (f) => (!f || chosen.has(f.id) ? f?.id : listOf(above(f)));
+  const pathOf = (f) => paths[f.id] || (above(f) ? `${pathOf(above(f))}/` : '') + f.name;
+  const songs = [];
+  for (const { parents, ...f } of files) {
+    const folder = above({ parents }), list = listOf(folder);
+    if (list) songs.push({ ...f, list, folder: folder.name, path: folder.id === home ? undefined : `${pathOf(folder)}/${f.name}` });
+  }
+  return { files: withoutSpareWavs(songs), paths: { ...paths, ...Object.fromEntries(lists.map((l) => [l.id, pathOf(known.get(l.id))])) } };
+}
+
+// The folders to choose from, most songs first: those with songs right inside them, and those that
+// bring several such folders together. Songs in a chosen folder don't count for the one around it.
+export function folderChoices({ folders, files }, chosen) {
+  const known = new Map(folders.map((f) => [f.id, { ...f, own: [], inside: [] }]));
+  const above = (f) => known.get(f.parents?.find((id) => known.has(id)));
+  for (const f of files) above(f)?.own.push(f);
+  for (const f of known.values()) { f.own = withoutSpareWavs(f.own).length; above(f)?.inside.push(f); }
+  const count = (f, skip) => f.inside.filter((x) => !skip.has(x.id)).map((x) => count(x, skip))
+    .reduce((sum, x) => ({ songs: sum.songs + x.songs, places: sum.places + x.places }), { songs: f.own, places: f.own ? 1 : 0 });
+  const nothing = new Set();
+  return [...known.values()].map((f) => {
+    const all = count(f, nothing).songs, { songs, places } = count(f, chosen), parent = above(f);
+    const several = f.inside.filter((x) => count(x, nothing).songs).length > 1;
+    if (!chosen.has(f.id) && !f.own && !several) return null;
+    const where = f.inside.length && places && !(places === 1 && f.own) ? ` in ${places} folder${places === 1 ? '' : 's'}`
+      : parent ? ` in ${parent.name}` : f.ownedByMe === false ? ', shared with you' : '';
+    const about = songs ? `${songs} song${songs === 1 ? '' : 's'}${where}` : all ? 'No other songs' : 'No songs';
+    return { id: f.id, name: f.name, all, about, searchText: fold(f.name) };
+  }).filter(Boolean).sort((a, b) => b.all - a.all || baseCompare(a.name, b.name));
+}
+
 // The person behind a voice's name, so one singer's voices and versions count as one singer:
 // "Kasane Teto AI 2" → "Kasane Teto", "HATSUNE_MIKU_V6_SOFT" → "Hatsune Miku".
 export function singerName(voice) {
@@ -40,8 +90,7 @@ export const sameSinger = (a, b) => fold(a) === fold(b);
 const featured = (title) => /[([](?:feat|ft)\.?\s+([^)\]]+)[)\]]/i.exec(title)?.[1].split(/\s*(?:&|,)\s*/).filter(Boolean) || [];
 
 // One song as the page shows it. `extra` is the optional per-file entry of the extras file.
-// `name` identifies the song in favorites and plays: the file name in the main folder, and the
-// whole path for other songs, so two files with the same name in different folders stay apart.
+// `name` identifies the song in favorites and plays; see `arrange`.
 export function makeTrack(file, extra) {
   const parsed = parseName(file.name);
   const title = extra?.title || parsed.title;
@@ -49,15 +98,14 @@ export function makeTrack(file, extra) {
   const artist = singers.join(' & ');
   const song = extra?.song_title || null;
   const name = file.path || file.name;
-  const byline = artist || parsed.recorded || file.folder || 'Unknown singer';
+  const byline = artist || parsed.recorded || file.folder;
   return {
     id: file.id,
     name,
     title,
     artist,
     byline, // what to show under the title
-    folder: file.folder || null,
-    other: !!file.path,
+    list: file.list, // the id of the folder whose playlist it's in
     singers,
     people: singers.map(singerName).filter((p, i, all) => all.findIndex((x) => sameSinger(x, p)) === i),
     bytes: Number(file.size) || 0,

@@ -5,16 +5,19 @@ const names = [
   'Mono - Small Hours.mp3', 'Aria & Mono - Second Light.mp3', 'Juniper - Weather Vane.mp3',
   'Juniper & Kestrel - Lowland.mp3', 'Mono - Static Bloom.mp3',
 ];
-const files = names.map((name, i) => ({
-  id: `demo${i + 1}`, name, size: String(1_200_000 + i * 90_000), mimeType: 'audio/mpeg',
-  modifiedTime: new Date(Date.UTC(2026, 11, 14 - i, 12)).toISOString(),
-}));
-
-const others = [['Sketches', 'Loose Thread.mp3'], ['Sketches', 'Tidewater - 2_23_25, 11.52 AM.wav'], ['Demo music', 'Juniper - Porch Song.mp3']]
-  .map(([folder, name], i) => ({
-    id: `demo${names.length + i + 1}`, name, folder, path: folder === 'Demo music' ? `${folder}/${name}` : `Demo music/${folder}/${name}`,
-    size: String(1_500_000 + i * 90_000), mimeType: 'audio/mpeg', modifiedTime: new Date(Date.UTC(2026, 10, 14 - i, 12)).toISOString(),
-  }));
+const folders = [
+  { id: 'demo-songs', name: 'Demo songs' }, { id: 'demo-music', name: 'Demo music' },
+  { id: 'demo-sketches', name: 'Sketches', parents: ['demo-music'] }, { id: 'demo-piano', name: 'Piano' },
+];
+const song = (name, parent, i, month) => ({
+  name, parents: [parent], size: String(1_200_000 + i * 90_000), mimeType: 'audio/mpeg',
+  modifiedTime: new Date(Date.UTC(2026, month, 14 - i, 12)).toISOString(),
+});
+const files = [
+  ...names.map((name, i) => song(name, 'demo-songs', i, 11)),
+  ...[['demo-sketches', 'Loose Thread.mp3'], ['demo-sketches', 'Tidewater - 2_23_25, 11.52 AM.wav'], ['demo-music', 'Juniper - Porch Song.mp3']].map(([parent, name], i) => song(name, parent, i, 10)),
+  ...['Juniper - Slow Rain.mp3', 'Juniper - First Snow.mp3'].map((name, i) => song(name, 'demo-piano', i, 9)),
+].map((f, i) => ({ id: `demo${i + 1}`, ...f }));
 
 // A few seconds of a soft chord as a WAV file.
 function tone(seed, seconds = 6) {
@@ -57,9 +60,18 @@ export function createDemoDrive() {
     signIn: async () => { signedIn = true; },
     signOut: () => { signedIn = false; },
     about: async () => ({ emailAddress: 'demo@example.com', displayName: 'Demo' }),
-    findFolder: async (text) => ({ id: 'demo-folder', name: text.trim() || 'Demo songs' }),
-    listAudio: async () => { await wait(200); return files; },
-    listTree: async () => { await wait(200); return others; },
+    findFolder: async (text) => {
+      const folder = folders.find((f) => f.name === text.trim());
+      if (!folder) throw new Error(`No folder called “${text.trim()}” in this Google account`);
+      return { id: folder.id, name: folder.name };
+    },
+    tree: async (tops, skip = new Set()) => {
+      await wait(200);
+      const found = [...tops];
+      for (const top of found) if (tops.includes(top) || !skip.has(top.id)) found.push(...folders.filter((f) => f.parents?.includes(top.id)));
+      return { folders: found, files: files.filter((f) => found.some((x) => f.parents.includes(x.id) && (tops.includes(x) || !skip.has(x.id)))) };
+    },
+    everything: async () => { await wait(400); return { folders, files }; },
     download: async (id, signal) => {
       await new Promise((resolve, reject) => {
         if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }

@@ -1,10 +1,12 @@
 // Google sign-in and every Drive call the player makes. No DOM.
 import { store } from './store.js';
+import { together } from './library.js';
 
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER = 'application/vnd.google-apps.folder';
 const SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
+const SONG = 'id,name,size,modifiedTime,mimeType,parents';
 const quote = (s) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 
 export class SignInNeeded extends Error {
@@ -109,37 +111,38 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     return { id: folder.id, name: folder.name };
   }
 
-  const listAudio = (folderId) =>
-    list(`${quote(folderId)} in parents and mimeType contains 'audio/' and trashed=false`, 'id,name,size,modifiedTime,mimeType');
-
-  // Every song in a folder and the folders inside it, except those directly in `skipId`. Each has
-  // the `folder` it is in and its `path` from the top folder. Asks once per level of folders.
-  async function listTree(top, skipId) {
-    const paths = new Map([[top.id, top.name]]);
-    const names = new Map([[top.id, top.name]]);
-    const songs = [];
-    let level = [top.id];
+  // Folders and songs inside `tops`, however deep, without opening the folders in `skip`. Asks once
+  // per level of folders.
+  async function tree(tops, skip = new Set()) {
+    const found = { folders: [...tops], files: [] };
+    const seen = new Set(tops.map((f) => f.id));
+    let level = [...seen];
     while (level.length) {
       const groups = [];
       for (let i = 0; i < level.length; i += 40) groups.push(level.slice(i, i + 40));
-      const found = (await Promise.all(groups.map((ids) =>
-        list(`(${ids.map((id) => `${quote(id)} in parents`).join(' or ')}) and (mimeType='${FOLDER}' or mimeType contains 'audio/') and trashed=false`,
-          'id,name,size,modifiedTime,mimeType,parents')))).flat();
+      const items = (await Promise.all(groups.map((ids) =>
+        list(`(${ids.map((id) => `${quote(id)} in parents`).join(' or ')}) and (mimeType='${FOLDER}' or mimeType contains 'audio/') and trashed=false`, SONG)))).flat();
       level = [];
-      for (const { parents, ...f } of found) {
-        const parent = parents?.find((id) => paths.has(id));
-        if (!parent) continue;
-        const path = `${paths.get(parent)}/${f.name}`;
-        if (f.mimeType !== FOLDER) {
-          if (parent !== skipId) songs.push({ ...f, path, folder: names.get(parent) });
-        } else if (!paths.has(f.id)) {
-          paths.set(f.id, path);
-          names.set(f.id, f.name);
-          level.push(f.id);
-        }
+      for (const f of items) {
+        if (f.mimeType !== FOLDER) { found.files.push(f); continue; }
+        if (seen.has(f.id)) continue;
+        seen.add(f.id);
+        found.folders.push({ id: f.id, name: f.name, parents: f.parents });
+        if (!skip.has(f.id)) level.push(f.id);
       }
     }
-    return songs;
+    return found;
+  }
+
+  // Every folder and song in Drive. Folders other people share are opened one level at a time,
+  // because a search can leave out what's inside them.
+  async function everything() {
+    const [folders, files] = await Promise.all([
+      list(`mimeType='${FOLDER}' and trashed=false`, 'id,name,parents,ownedByMe'),
+      list("mimeType contains 'audio/' and trashed=false", SONG),
+    ]);
+    const shared = folders.filter((f) => f.ownedByMe === false);
+    return together({ folders: [], files }, await tree(shared), { folders, files: [] });
   }
 
   async function download(id, signal) {
@@ -195,7 +198,7 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   }
 
   return {
-    init, signIn, signOut, authed, about, findFolder, listAudio, listTree, download, appFiles, children, readJson, writeFile,
+    init, signIn, signOut, authed, about, findFolder, tree, everything, download, appFiles, children, readJson, writeFile,
     expiresAt: () => token?.expiresAt || 0,
     ready: () => !!client,
     configured: !!clientId,

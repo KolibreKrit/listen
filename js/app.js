@@ -59,12 +59,12 @@ const els = {
 // What the list shows is in the address, so it survives a reload and can be shared.
 function readAddress() {
   const q = new URLSearchParams(location.search);
-  const sort = q.get('sort'), playlist = q.get('playlist');
+  const sort = q.get('sort');
   return {
     search: q.get('search') || '',
     filter: q.get('show') || 'all',
     sort: lib.SORTS.some(([key]) => key === sort) ? sort : store.get('sort', 'saved'),
-    playlist: playlist === 'main' || playlist === 'other' ? playlist : store.get('playlist', 'main'),
+    playlist: q.get('playlist') || store.get('playlist', null), // a folder's id
     singer: q.get('singer'), // the singer whose songs are showing, instead of a playlist
   };
 }
@@ -72,7 +72,7 @@ function address() {
   const url = new URL(location.href);
   const put = (key, value) => { if (value) url.searchParams.set(key, value); else url.searchParams.delete(key); };
   put('singer', ui.singer);
-  put('playlist', !ui.singer && ui.playlist === 'other' && 'other');
+  put('playlist', !ui.singer && ui.playlist !== ui.lists[0]?.id && ui.playlist);
   put('show', ui.filter !== 'all' && ui.filter);
   put('sort', ui.sort !== 'saved' && ui.sort);
   put('search', ui.search.trim());
@@ -84,19 +84,28 @@ function saveAddress(state = history.state) {
   history.replaceState(state, '', address());
 }
 
+// Up to version 9 there was one folder and "Other songs".
+if (!store.get('lists', null) && store.get('folder', null)) {
+  const folder = store.get('folder'), other = store.get('otherFolder', null);
+  store.set('lists', [folder, other].filter(Boolean).map(({ id, name }) => ({ id, name })));
+  store.set('home', folder.id);
+  store.set('files', [...store.get('files', []).map((f) => ({ ...f, list: folder.id, folder: folder.name })),
+    ...(other ? store.get('otherFiles', []).map((f) => ({ ...f, list: other.id })) : [])]);
+  store.set('playlist', store.get('playlist', 'main') === 'other' ? other?.id : folder.id);
+  for (const key of ['folder', 'otherFolder', 'otherFiles']) store.set(key, null);
+}
+
 const ui = {
   ...readAddress(),
-  sheet: null,                       // 'player' | 'settings' | null
-  folder: store.get('folder', null), // { id, name }
-  files: store.get('files', []),
-  otherFolder: store.get('otherFolder', null), // { id, name, from }, where `from` is the setting it came from
-  otherFiles: store.get('otherFiles', []),
+  sheet: null,                       // 'player' | 'settings' | 'folders' | null
+  lists: store.get('lists', []),     // the chosen folders, { id, name }; each is a playlist
+  files: store.get('files', []),     // the songs in them, see `lib.arrange`
   sorting: false,                          // a song in the queue is being dragged
   refreshing: false,
   pulled: false,                     // the reload came from pulling the list down
   refreshedAt: 0,
   error: null,
-  errorAt: null,                     // the part of Settings it belongs to: 'account' | 'folder' | null
+  errorAt: null,                     // the part of Settings it belongs to: 'account' | 'reload' | null
   offline: new Set(),
   keep: store.get('keep', true),
   update: false,
@@ -104,8 +113,8 @@ const ui = {
   queueOpen: false,                  // the player shows the queue instead of the picture
   queueShown: 0,                     // how many songs of it
 };
-const otherSongs = demo ? 'Demo music' : config.otherSongs;
-let allTracks = [];  // every song, so the queue can keep playing one playlist while the other shows
+const firstFolders = demo ? ['Demo songs', 'Demo music'] : config.folders || [];
+let allTracks = [];  // every song, so the queue can keep playing one playlist while another shows
 let tracks = [];     // the songs of the playlist on screen
 let trackById = new Map();
 let tracksGen = 0;
@@ -219,8 +228,7 @@ function withDrive(track, action, at) {
 // ---------- Library ----------
 function build({ silent = false } = {}) {
   const extras = sync.extras()?.tracks || {};
-  const mainIds = new Set(ui.files.map((f) => f.id)); // right after a folder change, the old list can still hold some
-  allTracks = [...ui.files, ...(otherSongs ? ui.otherFiles.filter((f) => !mainIds.has(f.id)) : [])].map((f) => lib.makeTrack(f, extras[f.path || f.name]));
+  allTracks = ui.files.map((f) => lib.makeTrack(f, extras[f.path || f.name]));
   trackById = new Map(allTracks.map((t) => [t.id, t]));
   showPlaylist();
   rowPool.clear();
@@ -229,9 +237,8 @@ function build({ silent = false } = {}) {
   player.setTracks(allTracks, { silent });
 }
 
-const inPlaylist = (key) => allTracks.filter((t) => t.other === (key === 'other'));
-const shownPlaylist = () => (tracks[0]?.other ? 'other' : 'main');
-const playlistName = (key) => (key === 'other' ? 'Other songs' : ui.folder?.name || 'Your folder');
+const inPlaylist = (id) => allTracks.filter((t) => t.list === id);
+const shownPlaylist = () => ui.lists.find((l) => l.id === ui.playlist) || ui.lists[0];
 function showPlaylist() {
   if (ui.singer) {
     tracks = allTracks.filter((t) => t.people.some((p) => lib.sameSinger(p, ui.singer)));
@@ -240,57 +247,58 @@ function showPlaylist() {
     ui.singer = null; // their last song is gone
     saveAddress();
   }
-  const others = inPlaylist('other');
-  tracks = ui.playlist === 'other' && others.length ? others : inPlaylist('main');
+  tracks = inPlaylist(shownPlaylist()?.id);
   tracksGen++;
 }
 
-// Everything in the "other songs" folder that isn't in the main one. A problem here leaves the
-// main playlist and the songs already known alone.
-async function loadOthers() {
-  if (!otherSongs) return;
-  try {
-    if (ui.otherFolder?.from !== otherSongs) {
-      ui.otherFolder = { ...(await drive.findFolder(otherSongs)), from: otherSongs };
-      store.set('otherFolder', ui.otherFolder);
-    }
-    const files = lib.withoutSpareWavs(await drive.listTree(ui.otherFolder, ui.folder.id));
-    ui.otherFiles = files.map(({ id, name, size, modifiedTime, mimeType, path, folder }) => ({ id, name, size, modifiedTime, mimeType, path, folder }));
-    store.set('otherFiles', ui.otherFiles);
-  } catch (error) {
-    if (error instanceof SignInNeeded) throw error;
-    ui.otherFolder = null; // look it up again next time
-    store.set('otherFolder', null);
-    fail(`Couldn’t load ${playlistName('other')}: ${error.message}`);
-    log(ui.error);
-  }
+// Sorts what was found in Drive into the playlists. A folder in `failed` keeps the songs it had.
+function putInPlaylists(found, failed = new Set()) {
+  const { files, paths } = lib.arrange(found, ui.lists, { home: store.get('home', null), paths: store.get('paths', {}) });
+  store.set('paths', paths);
+  ui.files = ui.lists.flatMap((l) => (failed.has(l.id) ? ui.files : files).filter((f) => f.list === l.id));
+  store.set('files', ui.files);
+  build({ silent: true });
+}
+
+// The first time, the folders come from config.js. Choosing none afterwards is a choice too.
+async function findFirstFolders() {
+  if (store.get('lists', null)) return;
+  const results = await Promise.allSettled(firstFolders.map((name) => drive.findFolder(name)));
+  const problem = results.find((r) => r.reason)?.reason;
+  if (problem instanceof SignInNeeded) throw problem;
+  ui.lists = results.map((r) => r.value).filter(Boolean);
+  if (results[0]?.value) store.set('home', results[0].value.id);
+  if (problem) fail(problem.message);
+  else if (ui.lists.length) store.set('lists', ui.lists);
 }
 
 async function refresh() {
   if (ui.refreshing) return;
   if (!drive.authed()) { render(); return; }
-  const at = ui.sheet === 'settings' ? 'folder' : null; // where a problem shows
+  const at = ui.sheet === 'settings' ? 'reload' : null; // where a problem shows
   ui.refreshing = true; fail(null); render();
   try {
-    if (!ui.folder) {
-      const first = demo ? 'Demo songs' : config.folder;
-      if (!first) { ui.refreshing = false; render(); return; }
-      ui.folder = await drive.findFolder(first);
-      store.set('folder', ui.folder);
+    await findFirstFolders();
+    const lists = ui.lists, ids = new Set(lists.map((l) => l.id)), failed = new Map();
+    const [trees] = await Promise.all([
+      Promise.all(lists.map((l) => drive.tree([l], ids).catch((error) => {
+        if (error instanceof SignInNeeded) throw error;
+        failed.set(l.id, `Couldn’t load “${l.name}”: ${error.status === 404 ? 'it’s no longer in your Drive' : error.message}`);
+        return { folders: [], files: [] };
+      }))),
+      sync.pull().catch((error) => log(`Couldn't read the ${appFolderName} folder: ${error.message}`)),
+    ]);
+    if (ui.lists !== lists) { ui.refreshing = false; await refresh(); return; } // folders were chosen meanwhile
+    if (failed.size) { fail([...failed.values()][0], at); for (const message of failed.values()) log(message); }
+    if (failed.size < lists.length || !lists.length) {
+      ui.refreshedAt = Date.now();
+      putInPlaylists(lib.together(...trees), failed);
+      await findKept();
+      downloadNew();
+      log(`Loaded ${lists.map((l) => `${inPlaylist(l.id).length} songs from “${l.name}”`).join(', ')}`);
     }
-    const [files] = await Promise.all([drive.listAudio(ui.folder.id), loadOthers(), sync.pull().catch((error) => log(`Couldn't read the ${appFolderName} folder: ${error.message}`))]);
-    ui.files = files.map(({ id, name, size, modifiedTime, mimeType }) => ({ id, name, size, modifiedTime, mimeType }));
-    store.set('files', ui.files);
-    ui.refreshedAt = Date.now();
-    build({ silent: true });
-    await findKept();
-    downloadNew();
-    log(`Loaded ${ui.files.length} songs from “${ui.folder.name}”${ui.otherFiles.length && ui.otherFolder ? ` and ${ui.otherFiles.length} others from “${ui.otherFolder.name}”` : ''}`);
   } catch (error) {
-    if (!(error instanceof SignInNeeded)) {
-      fail(error.status === 404 ? `The folder “${ui.folder?.name}” no longer exists. Choose another in Settings.` : `Couldn’t load your music: ${error.message}`, at);
-      log(ui.error);
-    }
+    if (!(error instanceof SignInNeeded)) { fail(`Couldn’t load your music: ${error.message}`, at); log(ui.error); }
   } finally {
     ui.refreshing = false;
     ui.pulled = false;
@@ -340,14 +348,6 @@ function visible() {
 }
 
 // ---------- Rendering ----------
-// Redraws a container without losing what the listener is typing in it.
-function redraw(container, html) {
-  const values = Object.fromEntries([...container.querySelectorAll('input[name]')].map((i) => [i.name, i.value]));
-  const focused = container.contains(document.activeElement) ? document.activeElement.name : null;
-  container.innerHTML = html;
-  for (const input of container.querySelectorAll('input[name]')) if (values[input.name]) input.value = values[input.name];
-  if (focused) container.querySelector(`input[name="${focused}"]`)?.focus();
-}
 function render() {
   const view = visible();
   renderBanners();
@@ -372,9 +372,8 @@ function renderHead(view = visible()) {
 
   const name = ui.singer;
   const bare = els.controls.hidden; // nothing to search or filter
-  const several = allTracks.some((t) => t.other);
-  const playlist = several || (ui.folder && !bare) ? playlistName(shownPlaylist()) : 'Listen';
-  const sig = [name, bare, several, playlist, ui.searching, tracksGen, picGen].join('\0');
+  const playlist = shownPlaylist()?.name;
+  const sig = [name, bare, playlist, ui.searching, tracksGen, picGen].join('\0');
   if (sig === lastHeadSig) return;
   lastHeadSig = sig;
   els.head.hidden = ui.searching && !bare;
@@ -386,9 +385,9 @@ function renderHead(view = visible()) {
     const voices = [...new Set(tracks.flatMap((t) => t.singers).filter((v) => lib.sameSinger(lib.singerName(v), name)))];
     els.singerArt.innerHTML = art({ singers: [voices.find((v) => picture(v)) || voices[0] || name], title: name });
     els.title.textContent = name;
-  } else if (several) {
+  } else if (playlist) {
     els.title.innerHTML = `<button data-action="openPlaylists" aria-haspopup="dialog"><span>${esc(playlist)}</span>${icon.down}</button>`;
-  } else els.title.textContent = playlist;
+  } else els.title.textContent = 'Listen';
 }
 
 // Downloads whatever the list shows: a playlist, a singer, a filter or a search.
@@ -430,15 +429,14 @@ function renderBanners() {
 
 // ---------- Before there are songs ----------
 const googleButton = `<button class="google" data-action="signIn">${icon.google}Sign in with Google</button>`;
-const folderForm = (button) => `<form data-form="folder" class="row"><input name="folder" aria-label="Google Drive folder name or link" placeholder="Google Drive folder name or link" autocomplete="off">${button}</form>`;
 els.loading.innerHTML = '<li class="track"><span class="track-main"><span class="lead"></span><span class="art"></span><span class="copy"><i></i><i></i></span></span></li>'.repeat(8);
 
 function startHtml() {
   if (!drive.configured) return '<p>Google sign-in isn’t set up for this copy of Listen.</p><a class="button primary" href="https://github.com/KolibreKrit/listen#run-your-own-copy" target="_blank" rel="noopener">Set up Google sign-in</a>';
   if (!drive.authed() && !allTracks.length) return googleButton;
-  if (drive.authed() && !ui.folder) return folderForm('<button class="primary">Open folder</button>');
+  if (drive.authed() && !ui.lists.length && !ui.refreshing) return '<button class="primary" data-action="openFolders">Choose folders</button>';
   if (drive.authed() && !ui.refreshedAt) return '<button class="primary" data-action="refresh">Reload songs</button>'; // a banner says what went wrong
-  return `<p>No songs in “${esc(playlistName('main'))}”</p><button class="primary" data-action="openSettings">Choose another folder</button>`;
+  return `<p>No songs in “${esc(shownPlaylist()?.name)}”</p><button class="primary" data-action="openFolders">Choose folders</button>`;
 }
 let lastStartHtml = '';
 function renderStart() {
@@ -449,7 +447,7 @@ function renderStart() {
   if (html === lastStartHtml) return;
   lastStartHtml = html;
   els.start.hidden = !html;
-  redraw(els.start, html);
+  els.start.innerHTML = html;
 }
 
 // ---------- Song List (surgical DOM updates + reusable row pool) ----------
@@ -706,10 +704,11 @@ function renderTime() {
 }
 
 // ---------- Persistent Sheets (Player & Settings) ----------
-// With room for it, the player stays open beside the list and `ui.sheet` is only ever Settings.
+// With room for it, the player stays open beside the list and `ui.sheet` is only ever Settings or Folders.
 const wide = matchMedia('(min-width: 1000px) and (min-height: 481px)');
 let playerEls = null;
 let settingsEls = null;
+let foldersEls = null;
 const playerShown = () => (wide.matches ? !!player.current() : ui.sheet === 'player');
 
 function renderSheets() {
@@ -719,10 +718,12 @@ function renderSheets() {
   }
   if (playerShown()) renderPlayer(els.player);
   else if (playerEls) { els.player.innerHTML = ''; playerEls = null; }
+  if (settingsEls && ui.sheet !== 'settings') { els.sheet.innerHTML = ''; settingsEls = null; }
+  if (foldersEls && ui.sheet !== 'folders') { els.sheet.innerHTML = ''; const { ticked } = foldersEls; foldersEls = null; queueMicrotask(() => useFolders(ticked)); }
   if (ui.sheet === 'settings') renderSettings(els.sheet);
-  else if (settingsEls) { els.sheet.innerHTML = ''; settingsEls = null; }
+  if (ui.sheet === 'folders') renderFolders(els.sheet);
   els.player.hidden = !playerEls;
-  els.sheet.hidden = !settingsEls;
+  els.sheet.hidden = !settingsEls && !foldersEls;
   document.body.classList.toggle('sheet-open', !!ui.sheet);
   els.main.inert = els.bar.inert = !!ui.sheet;
 }
@@ -887,44 +888,31 @@ function renderPlayer(sheet) {
 
 const tipButton = (about) => `<button class="icon tip-button" aria-label="About ${about}">${icon.info}</button>`;
 function mountSettings(sheet) {
+  sheet.setAttribute('aria-label', 'Settings');
   sheet.innerHTML = `<div class="sheet-body settings">
     <div class="sheet-head"><h2>Settings</h2><button class="icon" data-action="closeSheet" aria-label="Close settings">${icon.close}</button></div>
     ${drive.configured ? `<section><h3>Google account${tipButton('signing in')}</h3>
       <div class="row set-account"></div>
       <p class="problem" data-at="account" role="alert" hidden></p>
-    </section>
-    <section><h3>Music folder${tipButton('the music folder')}</h3>
-      ${folderForm('<button disabled>Change folder</button>')}
-      <div class="stack"><button data-action="refresh">Reload songs</button></div>
-      <p class="problem" data-at="folder" role="alert" hidden></p>
     </section>` : ''}
     ${offline.usable ? `<section><h3>Downloads</h3>
       <label class="toggle">Download songs as they play<input type="checkbox" data-action="keep"></label>
     </section>` : ''}
     <section><h3>Troubleshooting</h3>
-      <div class="stack"><button data-action="copyLog">Copy log</button></div>
+      <div class="stack">${drive.configured ? '<button data-action="refresh">Reload songs</button><p class="problem" data-at="reload" role="alert" hidden></p>' : ''}<button data-action="copyLog">Copy log</button></div>
     </section>
     <div class="about"><span>Version ${VERSION}</span><a class="button icon" href="https://github.com/KolibreKrit/listen" target="_blank" rel="noopener" aria-label="Source code on GitHub">${icon.github}</a></div>
   </div>`;
-  const [accountTip, folderTip] = sheet.querySelectorAll('.tip-button');
+  const accountTip = sheet.querySelector('.tip-button');
   settingsEls = {
     account: sheet.querySelector('.set-account'),
-    folder: sheet.querySelector('input[name="folder"]'),
-    folderTip,
     reload: sheet.querySelector('[data-action="refresh"]'),
     keepCheck: sheet.querySelector('input[data-action="keep"]'),
     problems: sheet.querySelectorAll('.problem'),
     last: {},
   };
   if (accountTip) accountTip.dataset.tip = 'Google asks you to sign in again every hour. Downloaded songs play without signing in.';
-  settingsEls.folder?.addEventListener('input', folderEdited);
 }
-// Change folder waits for a different folder to change to.
-function folderEdited() {
-  const input = settingsEls.folder, text = input.value.trim();
-  input.form.querySelector('button').disabled = !text || text === ui.folder?.name;
-}
-
 function renderSettings(sheet) {
   if (!settingsEls) mountSettings(sheet);
   const s = settingsEls, last = s.last;
@@ -935,12 +923,8 @@ function renderSettings(sheet) {
       : googleButton;
     if (last.accountHtml !== accountHtml) { s.account.innerHTML = accountHtml; last.accountHtml = accountHtml; }
 
-    const folder = ui.folder?.name || '';
-    if (last.folder !== folder) { s.folder.value = folder; last.folder = folder; folderEdited(); }
-    s.reload.disabled = ui.refreshing || !ui.folder;
+    s.reload.disabled = ui.refreshing || !ui.lists.length;
     s.reload.textContent = ui.refreshing ? 'Reloading songs' : 'Reload songs';
-    s.folderTip.dataset.tip = 'Any Google Drive folder of MP3s works.'
-      + (allTracks.some((t) => t.other) && ui.otherFolder ? ` ${playlistName('other')} are the rest of “${ui.otherFolder.name}”.` : '');
   }
 
   if (s.keepCheck) s.keepCheck.checked = ui.keep;
@@ -950,6 +934,124 @@ function renderSettings(sheet) {
     if (p.textContent !== text) p.textContent = text;
     p.hidden = !text;
   }
+}
+
+// ---------- Folders ----------
+// Every folder with songs in it, to tick as playlists. The ticks count once this closes.
+let found = null;       // see `lib.arrange`
+let foundAt = 0;
+let finding = false;
+let findProblem = null;
+let unread = new Set(); // chosen folders that didn't load, which keep the songs they had
+async function findFolders() {
+  finding = true; findProblem = null; renderSheets();
+  try {
+    let all = await drive.everything();
+    const failed = new Set();
+    for (const l of ui.lists) { // such as one that was opened from a link
+      if (!all.folders.some((f) => f.id === l.id)) all = lib.together(all, await drive.tree([l]).catch(() => { failed.add(l.id); return { folders: [l], files: [] }; }));
+    }
+    found = all;
+    unread = failed;
+    foundAt = Date.now();
+  } catch (error) {
+    if (!(error instanceof SignInNeeded)) { findProblem = `Couldn’t load your folders: ${error.message}`; log(findProblem); }
+  } finally {
+    finding = false;
+    renderSheets();
+  }
+}
+const linkedId = (text) => /folders\/([\w-]{10,})/.exec(text)?.[1];
+let linkProblem = null;
+async function openLink(text) {
+  linkProblem = null;
+  try {
+    const folder = await drive.findFolder(text);
+    found = lib.together(found, await drive.tree([folder]));
+  } catch (error) { linkProblem = error.status === 404 ? 'This account can’t open that folder' : error.message; }
+  renderSheets();
+}
+
+function mountFolders(sheet) {
+  if (Date.now() - foundAt > 60_000) found = null;
+  findProblem = null;
+  sheet.setAttribute('aria-label', 'Folders');
+  sheet.innerHTML = `<div class="sheet-body folders">
+    <div class="sheet-head"><h2>Folders</h2><button class="icon" data-action="closeSheet" aria-label="Close folders">${icon.close}</button></div>
+    <label class="search"><span class="search-icon">${icon.search}</span><input type="search" placeholder="Search or paste a link" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search folders or paste a link"></label>
+    <div class="results"></div>
+  </div>`;
+  const search = sheet.querySelector('input');
+  foldersEls = { search, results: sheet.querySelector('.results'), ticked: ui.lists, first: new Set(ui.lists.map((l) => l.id)), cap: 50, html: null, ids: null };
+  search.addEventListener('input', () => {
+    const text = search.value, id = linkedId(text);
+    foldersEls.cap = 50;
+    linkProblem = null;
+    if (id && found && !found.folders.some((f) => f.id === id)) openLink(text);
+    renderSheets();
+  });
+}
+function renderFolders(sheet) {
+  if (!foldersEls) mountFolders(sheet);
+  if (drive.authed() && !found && !finding && !findProblem) { findFolders(); return; }
+  const f = foldersEls, text = f.search.value.trim(), id = linkedId(text), ticked = new Set(f.ticked.map((l) => l.id));
+  let html = '', rows = [];
+  if (!drive.authed() && !found) html = googleButton;
+  else if (findProblem) html = `<p class="problem" role="alert">${esc(findProblem)}</p><button data-action="findFolders">Try again</button>`;
+  else if (!found) html = `<ol class="loading" aria-hidden="true">${'<li class="folder"><span class="copy"><i></i><i></i></span></li>'.repeat(8)}</ol>`;
+  else {
+    const all = lib.folderChoices(found, ticked);
+    rows = id ? all.filter((r) => r.id === id) : lib.search(all, text);
+    rows.sort((a, b) => f.first.has(b.id) - f.first.has(a.id));
+    if (!rows.length) {
+      const known = found.folders.some((x) => x.id === id);
+      html = id && !known && !linkProblem ? '<p class="empty"><span class="spinner"></span></p>'
+        : `<p class="empty">${esc(id ? linkProblem || 'No songs in that folder' : text ? `No folders called “${text}”` : 'No songs in this Google account')}</p>`;
+    }
+  }
+  f.search.parentElement.hidden = !found;
+  const more = rows.length > f.cap;
+  rows = rows.slice(0, f.cap);
+  const ids = rows.map((r) => r.id).join() + more;
+  if (rows.length && f.ids !== ids) {
+    html = `<ol>${rows.map((r) => `<li><label class="folder">${icon.folder}<span class="copy"><span class="title">${esc(r.name)}</span><span class="meta"></span></span><input type="checkbox" data-action="tickFolder" data-id="${esc(r.id)}"></label></li>`).join('')}</ol>${more ? '<button data-action="moreFolders">Show more</button>' : ''}`;
+  }
+  if (rows.length ? f.ids !== ids : f.html !== html) f.results.innerHTML = html;
+  f.ids = rows.length ? ids : null;
+  f.html = html;
+  f.results.querySelectorAll('.folder input').forEach((input, i) => {
+    input.checked = ticked.has(rows[i].id);
+    input.previousElementSibling.querySelector('.meta').textContent = rows[i].about; // changes with the ticks around it
+  });
+}
+function tickFolder(id, on) {
+  const { name } = found.folders.find((f) => f.id === id);
+  foldersEls.ticked = on ? [...foldersEls.ticked, { id, name }] : foldersEls.ticked.filter((l) => l.id !== id);
+  renderSheets();
+}
+async function useFolders(ticked) {
+  const before = new Set(ui.lists.map((l) => l.id)), after = new Set(ticked.map((l) => l.id));
+  const added = ticked.filter((l) => !before.has(l.id));
+  if (!added.length && after.size === before.size) return;
+  log(`Chose the folders ${ticked.map((l) => `“${l.name}”`).join(', ') || '(none)'}`);
+  const left = new Set(allTracks.filter((t) => !after.has(t.list)).map((t) => t.id));
+  ui.lists = ticked;
+  store.set('lists', ui.lists);
+  if (added.length || !after.has(ui.playlist)) ui.playlist = (added.at(-1) || ticked[0])?.id;
+  store.set('playlist', ui.playlist);
+  ui.filter = 'all';
+  fail(null);
+  putInPlaylists(found, unread);
+  render();
+  scrollTo(0, 0);
+  saveAddress();
+  // A folder's downloads go with it.
+  for (const id of wholeLists) if (!after.has(id)) wholeLists.delete(id);
+  saveDownloads();
+  if (current && !trackById.has(current.id)) current.controller.abort();
+  await offline.forgetSongs((id) => left.has(id) && !trackById.has(id)).catch((error) => log(`Couldn’t remove downloads: ${error.message}`));
+  await findKept();
+  render();
 }
 
 // ---------- Song menu, messages and singers ----------
@@ -1009,7 +1111,8 @@ function openMenu(t) {
 }
 function openPlaylists() {
   const now = shownPlaylist();
-  showMenu('Playlist', ['main', 'other'].map((key) => `<button data-action="playlist" data-key="${key}" aria-current="${key === now}"><span>${esc(playlistName(key))}</span>${key === now ? icon.check : ''}</button>`).join(''));
+  showMenu('Playlist', ui.lists.map((l) => `<button data-action="playlist" data-id="${esc(l.id)}" aria-current="${l === now}"><span>${esc(l.name)}</span>${l === now ? icon.check : ''}</button>`).join('')
+    + `<button data-action="openFolders">${icon.add}<span>Add or remove folders</span></button>`);
 }
 // Filters and sorting apply at once, so the list behind shows the result.
 function openFilters() {
@@ -1133,8 +1236,8 @@ const actions = {
   openPlaylists() { openPlaylists(); },
   playlist(el) {
     els.menu.close();
-    if (el.dataset.key === shownPlaylist()) return;
-    ui.playlist = el.dataset.key;
+    if (el.dataset.id === shownPlaylist()?.id) return;
+    ui.playlist = el.dataset.id;
     store.set('playlist', ui.playlist);
     ui.filter = 'all'; // the other playlist may not have the chosen filter
     showPlaylist();
@@ -1173,6 +1276,10 @@ const actions = {
   jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
   openPlayer() { ui.queueOpen = false; openSheet('player'); renderTime(); },
   openSettings() { openSheet('settings'); },
+  openFolders() { els.menu.close(); withDrive(null, () => openSheet('folders')); },
+  tickFolder(el) { tickFolder(el.dataset.id, el.checked); },
+  moreFolders() { foldersEls.cap += 50; renderSheets(); },
+  findFolders() { findFolders(); },
   closeSheet() { closeSheet(); },
   signIn() { fail(null); withDrive(null, () => render(), 'account'); },
   signOut() { stopDownloads(allTracks); drive.signOut(); log('Signed out'); render(); },
@@ -1211,10 +1318,10 @@ const actions = {
 // ---------- Downloads ----------
 // A playlist downloaded as a whole stays that way: songs new to it download when the list loads.
 // Songs of it that were removed or stopped by themselves are left out until they're asked for.
-const wholeLists = new Set(store.get('wholeLists', [])); // see `listId`
+const wholeLists = new Set(store.get('wholeLists', [])); // folder ids
 const leftOut = new Set(store.get('leftOut', []));       // song ids
 const removing = new Set(store.get('removing', []));     // ids of removed songs that Undo can still bring back
-let removingAll = false;  // nothing listed is left, so songs of folders chosen before go too
+let removingAll = false;  // nothing listed is left, so songs that aren't listed any more go too
 let queued = [];      // { id, asked }, where `asked` means a problem with it is worth a message
 let current = null;   // { id, controller } of the one downloading now
 function saveDownloads() {
@@ -1222,7 +1329,6 @@ function saveDownloads() {
   store.set('leftOut', [...leftOut]);
   store.set('removing', [...removing]);
 }
-const listId = (key) => `${key}:${(key === 'other' ? ui.otherFolder : ui.folder)?.id}`; // another folder is another list
 const isQueued = (id) => queued.some((q) => q.id === id);
 
 function kept(id) {
@@ -1245,9 +1351,9 @@ async function findKept() {
 function download(list) {
   if (navigator.onLine === false) { toast('No connection'); return; }
   const ids = new Set(list.map((t) => t.id));
-  for (const key of ['main', 'other']) {
-    const songs = inPlaylist(key);
-    if (songs.length && songs.every((t) => ids.has(t.id))) wholeLists.add(listId(key));
+  for (const l of ui.lists) {
+    const songs = inPlaylist(l.id);
+    if (songs.length && songs.every((t) => ids.has(t.id))) wholeLists.add(l.id);
   }
   for (const id of ids) {
     leftOut.delete(id);
@@ -1264,7 +1370,7 @@ function queue(list, asked) {
   runDownloads();
 }
 function downloadNew() {
-  for (const key of ['main', 'other']) if (wholeLists.has(listId(key))) queue(inPlaylist(key).filter((t) => !leftOut.has(t.id)), false);
+  for (const id of wholeLists) queue(inPlaylist(id).filter((t) => !leftOut.has(t.id)), false);
 }
 async function runDownloads() {
   if (current) return;
@@ -1295,10 +1401,9 @@ async function runDownloads() {
 
 // Leaves songs out of the playlists that stay downloaded, or ends that if it's all of one.
 function leaveOut(ids) {
-  for (const key of ['main', 'other']) {
-    if (!wholeLists.has(listId(key))) continue;
-    const songs = inPlaylist(key), rest = songs.some((t) => !ids.has(t.id) && (ui.offline.has(t.id) || isQueued(t.id)));
-    if (!rest) wholeLists.delete(listId(key));
+  for (const list of [...wholeLists]) {
+    const songs = inPlaylist(list), rest = songs.some((t) => !ids.has(t.id) && (ui.offline.has(t.id) || isQueued(t.id)));
+    if (!rest) wholeLists.delete(list);
     for (const t of songs) if (!rest) leftOut.delete(t.id); else if (ids.has(t.id) && !ui.offline.has(t.id)) leftOut.add(t.id);
   }
   saveDownloads();
@@ -1372,27 +1477,6 @@ document.addEventListener('click', (event) => {
 document.addEventListener('change', (event) => {
   const el = event.target.closest('input[data-action]');
   if (el) actions[el.dataset.action]?.(el);
-});
-document.addEventListener('submit', (event) => {
-  const form = event.target.closest('[data-form="folder"]');
-  if (!form) return;
-  event.preventDefault();
-  const text = new FormData(form).get('folder')?.toString().trim();
-  if (!text) return;
-  fail(null);
-  withDrive(null, async () => {
-    try {
-      ui.folder = await drive.findFolder(text);
-      store.set('folder', ui.folder);
-      log(`Chose the folder “${ui.folder.name}”`);
-      closeSheet();
-      ui.refreshedAt = 0;
-      await refresh();
-    } catch (error) {
-      fail(error.message, 'folder');
-      render();
-    }
-  }, 'folder');
 });
 function renderView() { const v = visible(); renderHead(v); renderList(v); }
 function searchFor(text) {
