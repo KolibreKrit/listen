@@ -79,7 +79,6 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       if (!track || urls.has(id)) continue;
       try {
         await url(track);
-        if (gen === prefetchGen) onChange('ready');
       } catch (error) {
         if (error.name === 'AbortError') return;
         if (error instanceof SignInNeeded) return;
@@ -99,9 +98,10 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     awaiting = false;
     state.playing = false;
     state.loading = false;
-    if (error instanceof SignInNeeded) state.problem = { message: 'Sign in to Google to play songs that aren’t on this phone', signIn: true };
+    if (error instanceof SignInNeeded) state.problem = { message: 'Sign in to Google to play this song', signIn: true };
     else if (error.name === 'NotAllowedError') state.problem = { message: 'Tap play to start' };
-    else state.problem = { message: navigator.onLine === false ? 'No connection, and this song isn’t on this phone' : `Couldn't play “${track.title}”: ${error.message}` };
+    else if (error.name === 'NotSupportedError') state.problem = { message: 'This browser can’t play this file' };
+    else state.problem = { message: navigator.onLine === false ? 'No connection, and this song isn’t downloaded' : `Couldn’t play this song: ${error.message}` };
     log(`Couldn't start “${track.title}”${why ? ` (${why})` : ''}: ${error.name} ${error.message}`);
     changed(false);
   }
@@ -266,8 +266,6 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     cycleRepeat() { state.repeat = { off: 'all', all: 'one', one: 'off' }[state.repeat]; changed(true); },
     upNext(n) { return queue.upNext(n).map((id) => state.tracks.get(id)).filter(Boolean); },
     upNextCount: () => queue.upNext().length,
-    queuedCount: () => queue.queued,
-    ready: (id) => urls.has(id),
     // Pre-warms a song already known to be offline (zero network) so tapping Resume is instant.
     warm(track) { if (track && !urls.has(track.id) && !inflight.has(track.id)) url(track).catch(() => {}); },
     // The song `delta` places away in the queue, wrapping around.

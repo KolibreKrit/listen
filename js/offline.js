@@ -52,10 +52,6 @@ export const offline = {
   async keepPicture(id, version, blob) {
     if (usable) await (await open(PICTURES)).put(key('picture', id, version), new Response(blob));
   },
-  async usage() {
-    const estimate = await navigator.storage?.estimate?.().catch(() => null);
-    return estimate ? { used: estimate.usage || 0, quota: estimate.quota || 0 } : null;
-  },
   async persist() {
     return navigator.storage?.persist?.().catch(() => false) ?? false;
   },

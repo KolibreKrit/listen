@@ -1,5 +1,5 @@
 // Touch gestures in the full player: swiping it to change song or close it, and dragging songs
-// around in Up next. Knows the elements involved, not what the actions do.
+// around in the queue. Knows the elements involved, not what the actions do.
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // Swipe the song left for the next one and right for the previous one, or pull the player down to

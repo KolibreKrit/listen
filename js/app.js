@@ -19,12 +19,9 @@ const diag = createLog();
 const log = diag.log;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const timeFmt = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' });
-const dateTimeFmt = new Intl.DateTimeFormat([], { dateStyle: 'short', timeStyle: 'medium' });
-const time = (t) => timeFmt.format(t);
+const time = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 const els = {
-  subtitle: $('subtitle'),
   playlists: $('playlists'),
   playAll: $('playAll'),
   shuffleAll: $('shuffleAll'),
@@ -33,6 +30,9 @@ const els = {
   banners: $('banners'),
   search: $('search'),
   sort: $('sort'),
+  start: $('start'),
+  controls: $('controls'),
+  loading: $('loading'),
   chips: $('chips'),
   tracks: $('tracks'),
   empty: $('empty'),
@@ -48,31 +48,57 @@ const els = {
   singerHead: $('singerHead'),
   singerFace: $('singerFace'),
   singerName: $('singerName'),
-  singerCount: $('singerCount'),
   menu: $('menu'),
   toast: $('toast'),
+  tip: $('tip'),
 };
 
+// What the list shows is in the address, so it survives a reload and can be shared.
+function readAddress() {
+  const q = new URLSearchParams(location.search);
+  const sort = q.get('sort'), playlist = q.get('playlist');
+  return {
+    search: q.get('search') || '',
+    filter: q.get('show') || 'all',
+    sort: lib.SORTS.some(([key]) => key === sort) ? sort : store.get('sort', 'saved'),
+    playlist: playlist === 'main' || playlist === 'other' ? playlist : store.get('playlist', 'main'),
+    singer: q.get('singer'), // the singer whose songs are showing, instead of a playlist
+  };
+}
+function address() {
+  const url = new URL(location.href);
+  const put = (key, value) => { if (value) url.searchParams.set(key, value); else url.searchParams.delete(key); };
+  put('singer', ui.singer);
+  put('playlist', !ui.singer && ui.playlist === 'other' && 'other');
+  put('show', ui.filter !== 'all' && ui.filter);
+  put('sort', ui.sort !== 'saved' && ui.sort);
+  put('search', ui.search.trim());
+  return url.href.replace(/([?&]demo)=(?=[&#]|$)/, '$1');
+}
+let addressTimer = null;
+function saveAddress(state = history.state) {
+  clearTimeout(addressTimer);
+  history.replaceState(state, '', address());
+}
+
 const ui = {
-  search: '',
-  filter: 'all',
-  sort: store.get('sort', 'saved'),
+  ...readAddress(),
   sheet: null,                       // 'player' | 'settings' | null
   folder: store.get('folder', null), // { id, name }
   files: store.get('files', []),
   otherFolder: store.get('otherFolder', null), // { id, name, from }, where `from` is the setting it came from
   otherFiles: store.get('otherFiles', []),
-  playlist: store.get('playlist', 'main'), // 'main' | 'other'
-  singer: history.state?.singer || null,   // the singer whose songs are showing, instead of a playlist
-  sorting: false,                          // a song in Up next is being dragged
+  sorting: false,                          // a song in the queue is being dragged
   refreshing: false,
   refreshedAt: 0,
   error: null,
+  errorAt: null,                     // the part of Settings it belongs to: 'account' | 'folder' | 'downloads' | null
   offline: new Set(),
   keep: store.get('keep', true),
-  downloading: null,                 // { done, total, stop }
+  downloading: null,                 // { key, done, total, stop }
   update: false,
   seeking: false,
+  queueShown: 0,                     // how many songs the player lists under Queue
 };
 const otherSongs = demo ? 'Demo music' : config.otherSongs;
 let allTracks = [];  // every song, so the queue can keep playing one playlist while the other shows
@@ -90,7 +116,7 @@ diag.attach(drive, sync.device);
 function onAuth(kind) {
   if (kind === 'signed-in') {
     log(`Signed in to Google; good until ${time(drive.expiresAt())}`);
-    ui.error = null;
+    fail(null);
     if (!ui.refreshedAt || !allTracks.length) refresh(); else { sync.push(); diag.save(); }
   }
   if (kind === 'expired') log('Google sign-in ran out (Drive said 401)');
@@ -157,7 +183,7 @@ async function source(track, signal) {
   log(`Downloaded “${track.title}”: ${lib.megabytes(blob.size)} in ${((performance.now() - started) / 1000).toFixed(1)} s`);
   if (ui.keep && offline.usable) {
     offline.keepSong(track, blob).then(() => { ui.offline.add(track.id); offlineGen++; render(); })
-      .catch((error) => log(`Couldn't keep “${track.title}” on this phone: ${error.message}`));
+      .catch((error) => log(`Couldn't keep “${track.title}” on this device: ${error.message}`));
   }
   return blob;
 }
@@ -166,7 +192,6 @@ const player = createPlayer({
   log,
   onChange: (what) => {
     if (what === 'time') renderTime();
-    else if (what === 'ready') { if (ui.sheet === 'player') renderSheet(); }
     else render();
   },
   onPlayed: (track) => { sync.played(track); log(`Counted a play of “${track.title}”`); },
@@ -178,10 +203,12 @@ const player = createPlayer({
 
 // Taps that may need Drive: sign in first (inside the tap, as iOS requires), then act.
 function needsSignIn(track) { return !drive.authed() && !(track && ui.offline.has(track.id)); }
-function withDrive(track, action) {
+function fail(message, at = null) { ui.error = message; ui.errorAt = at; }
+function withDrive(track, action, at) {
   if (!needsSignIn(track)) { action(); return; }
-  if (!drive.ready()) { ui.error = drive.configured ? 'Google sign-in is still loading. Try again in a moment.' : 'This copy has no Google client ID yet: see the README.'; render(); return; }
-  drive.signIn().then(action, (error) => { ui.error = error.message; log(`Sign-in didn't finish: ${error.message}`); render(); });
+  if (navigator.onLine === false) { toast('No connection'); return; }
+  if (!drive.ready()) { fail('Google sign-in is still loading. Try again in a moment.', at); render(); return; }
+  drive.signIn().then(action, (error) => { fail(error.closed ? null : error.message, at); log(`Sign-in didn't finish: ${error.message}`); render(); });
 }
 
 // ---------- Library ----------
@@ -205,7 +232,7 @@ function showPlaylist() {
     tracksGen++;
     if (tracks.length || !allTracks.length) return;
     ui.singer = null; // their last song is gone
-    history.replaceState(null, '');
+    saveAddress();
   }
   const others = inPlaylist('other');
   tracks = ui.playlist === 'other' && others.length ? others : inPlaylist('main');
@@ -228,7 +255,7 @@ async function loadOthers() {
     if (error instanceof SignInNeeded) throw error;
     ui.otherFolder = null; // look it up again next time
     store.set('otherFolder', null);
-    ui.error = `Couldn't load your other songs: ${error.message}`;
+    fail(`Couldn’t load ${playlistName('other')}: ${error.message}`);
     log(ui.error);
   }
 }
@@ -236,7 +263,7 @@ async function loadOthers() {
 async function refresh() {
   if (ui.refreshing) return;
   if (!drive.authed()) { render(); return; }
-  ui.refreshing = true; ui.error = null; render();
+  ui.refreshing = true; fail(null); render();
   try {
     if (!ui.folder) {
       const first = demo ? 'Demo songs' : config.folder;
@@ -254,7 +281,7 @@ async function refresh() {
     log(`Loaded ${ui.files.length} songs from “${ui.folder.name}”${ui.otherFiles.length && ui.otherFolder ? ` and ${ui.otherFiles.length} others from “${ui.otherFolder.name}”` : ''}`);
   } catch (error) {
     if (!(error instanceof SignInNeeded)) {
-      ui.error = error.status === 404 ? `The folder “${ui.folder?.name}” is gone. Choose another in Settings.` : `Couldn't load your music: ${error.message}`;
+      fail(error.status === 404 ? `The folder “${ui.folder?.name}” no longer exists. Choose another in Settings.` : `Couldn’t load your music: ${error.message}`);
       log(ui.error);
     }
   } finally {
@@ -277,14 +304,7 @@ function visible() {
   }
   const heard = sync.heard();
   const all = lib.filters(tracks, heard, ui.offline);
-  let favorites = 0, plays = 0;
-  for (const t of tracks) {
-    const h = heard.get(t.name);
-    if (h) {
-      if (h.favorite) favorites++;
-      if (h.plays) plays += h.plays;
-    }
-  }
+  const chosen = all.find((f) => f.key === ui.filter) || all[0]; // a shared address can name a status no song has now
   const onlyHeardChanged = visCache
     && visCache.tracksGen === tracksGen
     && visCache.offlineGen === offlineGen
@@ -301,14 +321,13 @@ function visible() {
   let list;
   if (onlyHeardChanged && ui.filter !== 'favorites' && ui.sort !== 'plays' && ui.sort !== 'played') {
     list = visCache.list;
-  } else if (onlyOfflineChanged && ui.filter !== 'offline') {
+  } else if (onlyOfflineChanged && ui.filter !== 'downloaded') {
     list = visCache.list;
   } else {
-    const chosen = all.find((f) => f.key === ui.filter) || all[0];
     const filtered = chosen.key === 'all' ? tracks : tracks.filter(chosen.test);
     list = lib.sort(lib.search(filtered, ui.search), ui.sort, heard);
   }
-  visCache = { tracksGen, offlineGen, heardGen, search: ui.search, filter: ui.filter, sort: ui.sort, all, list, favorites, plays };
+  visCache = { tracksGen, offlineGen, heardGen, search: ui.search, filter: ui.filter, sort: ui.sort, all, chosen, list };
   return visCache;
 }
 
@@ -325,6 +344,7 @@ function render() {
   const view = visible();
   renderHead(view);
   renderBanners();
+  renderStart();
   renderPlaylists();
   renderList(view);
   renderBar();
@@ -332,15 +352,9 @@ function render() {
   renderTime();
 }
 
-let lastSubtitle = '', lastEmptyDisabled = null, lastRefreshing = null;
+let lastEmptyDisabled = null, lastRefreshing = null;
 function renderHead(view = visible()) {
-  renderSingerHead(view);
-  const subtitle = tracks.length
-    ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'} ${tracks[0].other ? `from ${ui.otherFolder?.name || otherSongs}` : `in ${ui.folder?.name || 'your folder'}`}` +
-      (view.favorites ? ` · ${view.favorites} ${view.favorites === 1 ? 'favorite' : 'favorites'}` : '') +
-      (view.plays ? ` · ${view.plays} ${view.plays === 1 ? 'play' : 'plays'}` : '')
-    : ui.refreshing ? 'Reading your folder…' : 'Your music in Google Drive';
-  if (subtitle !== lastSubtitle) { els.subtitle.textContent = subtitle; lastSubtitle = subtitle; }
+  renderSingerHead();
   const empty = !view.list.length;
   if (empty !== lastEmptyDisabled) {
     els.playAll.disabled = empty;
@@ -354,9 +368,9 @@ function renderHead(view = visible()) {
 }
 
 let lastSingerSig = null;
-function renderSingerHead(view) {
+function renderSingerHead() {
   const name = ui.singer;
-  const sig = name ? [name, tracks.length, view.favorites, view.plays, picGen].join('\0') : '';
+  const sig = name ? [name, tracksGen, picGen].join('\0') : '';
   if (sig === lastSingerSig) return;
   lastSingerSig = sig;
   els.singerHead.hidden = !name;
@@ -365,20 +379,18 @@ function renderSingerHead(view) {
   const voices = [...new Set(tracks.flatMap((t) => t.singers).filter((v) => lib.sameSinger(lib.singerName(v), name)))];
   els.singerFace.innerHTML = faces({ singers: [voices.find((v) => picture(v)) || voices[0] || name], title: name });
   els.singerName.textContent = name;
-  els.singerCount.textContent = `${count(tracks.length, 'song')}${view.favorites ? ` · ${count(view.favorites, 'favorite')}` : ''}${view.plays ? ` · ${count(view.plays, 'play')}` : ''}`;
 }
-const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 let lastPlaylistsSig = null;
 function renderPlaylists() {
   const keys = ['main', 'other'];
-  const counts = { main: 0, other: 0 };
-  for (const t of allTracks) counts[t.other ? 'other' : 'main']++;
-  const sig = (ui.singer ? 'singer\n' : '') + keys.map((k) => `${playlistName(k)}\0${counts[k]}`).join('\n');
+  const others = allTracks.some((t) => t.other);
+  const loading = !els.loading.hidden && !!otherSongs; // hold its place until the songs are here
+  const sig = ui.singer || !(others || loading) ? '' : others ? keys.map(playlistName).join('\n') : 'loading';
   if (sig !== lastPlaylistsSig) {
     lastPlaylistsSig = sig;
-    els.playlists.hidden = !counts.other || !!ui.singer;
-    els.playlists.innerHTML = keys.map((k) => `<button data-action="playlist" data-key="${k}"><span class="name">${esc(playlistName(k))}</span><span class="count">${counts[k]}</span></button>`).join('');
+    els.playlists.hidden = !sig;
+    els.playlists.innerHTML = others ? keys.map((k) => `<button data-action="playlist" data-key="${k}"><span class="name">${esc(playlistName(k))}</span></button>`).join('') : '';
   }
   const shown = tracks[0]?.other ? 'other' : 'main';
   for (const btn of els.playlists.children) {
@@ -387,52 +399,62 @@ function renderPlaylists() {
   }
 }
 
-function banner(tone, text, action = '', label = '') {
-  return `<div class="banner" data-tone="${tone}"><span>${text}</span>${action ? `<button class="small" data-action="${action}">${label}</button>` : ''}</div>`;
+function banner(tone, text, button = '') {
+  return `<div class="banner" data-tone="${tone}"><span>${text}</span>${button}</div>`;
 }
 let lastBannersHtml = null;
 function renderBanners() {
   const out = [];
-  if (ui.update) out.push(banner('info', 'A newer version of Listen is ready.', 'reload', 'Reload'));
-  if (!drive.configured) out.push(banner('warn', 'This copy has no Google client ID yet. The README says how to add one.'));
-  else if (!drive.authed()) {
-    out.push(allTracks.length
-      ? banner('info', ui.offline.size ? `Signed out of Google. The ${ui.offline.size} songs on this phone still play.` : 'Signed out of Google.', 'signIn', 'Sign in')
-      : banner('info', 'Sign in with Google to load your music from Drive.', 'signIn', 'Sign in with Google'));
-  }
-  if (navigator.onLine === false) out.push(banner('warn', 'No connection. Songs on this phone still play.'));
-  if (ui.error) out.push(banner('warn', esc(ui.error), 'dismiss', 'OK'));
-  if (drive.authed() && !ui.folder && !config.folder && !demo && !ui.refreshing)
-    out.push(`<div class="banner" data-tone="info"><form data-form="folder" class="folder-form"><span>Which Drive folder holds your music?</span><input name="folder" placeholder="Folder name or link" autocomplete="off"><button class="small">Use folder</button></form></div>`);
+  const offlineNow = navigator.onLine === false;
+  document.body.classList.toggle('no-connection', offlineNow);
+  if (ui.update) out.push(banner('info', 'New version available', '<button class="small" data-action="reload">Reload</button>'));
+  if (offlineNow) out.push(banner('warn', ui.offline.size ? 'No connection. Downloaded songs still play.' : 'No connection'));
+  else if (drive.configured && !drive.authed() && allTracks.length) out.push(banner('info', 'Signed out of Google', '<button class="small" data-action="signIn">Sign in</button>'));
+  if (ui.error) out.push(banner('warn', esc(ui.error), `<button class="icon" data-action="dismiss" aria-label="Dismiss">${icon.close}</button>`));
   const html = out.join('');
   if (html === lastBannersHtml) return;
   lastBannersHtml = html;
-  redraw(els.banners, html);
+  els.banners.innerHTML = html;
+}
+
+// ---------- Before there are songs ----------
+const googleButton = `<button class="google" data-action="signIn">${icon.google}Sign in with Google</button>`;
+const folderForm = (button) => `<form data-form="folder" class="row"><input name="folder" aria-label="Google Drive folder name or link" placeholder="Google Drive folder name or link" autocomplete="off">${button}</form>`;
+els.loading.innerHTML = '<li class="track"><span class="track-main"><span class="lead"></span><span class="face"></span><span class="copy"><i></i><i></i></span></span></li>'.repeat(8);
+
+function startHtml() {
+  if (!drive.configured) return '<p>Google sign-in isn’t set up for this copy of Listen.</p><a class="button primary" href="https://github.com/KolibreKrit/listen#run-your-own-copy" target="_blank" rel="noopener">Set up Google sign-in</a>';
+  if (!drive.authed() && !allTracks.length) return googleButton;
+  if (drive.authed() && !ui.folder) return folderForm('<button class="primary">Open folder</button>');
+  if (drive.authed() && !ui.refreshedAt) return '<button class="primary" data-action="refresh">Reload songs</button>'; // a banner says what went wrong
+  return `<p>No songs in “${esc(playlistName('main'))}”</p><button class="primary" data-action="openSettings">Choose another folder</button>`;
+}
+let lastStartHtml = '';
+function renderStart() {
+  const loading = !tracks.length && ui.refreshing;
+  const html = tracks.length || loading ? '' : startHtml();
+  els.loading.hidden = !loading;
+  els.controls.hidden = !!html;
+  els.refresh.hidden = !tracks.length && !(drive.authed() && (ui.folder || ui.refreshing));
+  if (html === lastStartHtml) return;
+  lastStartHtml = html;
+  els.start.hidden = !html;
+  redraw(els.start, html);
 }
 
 // ---------- Chips & Song List (surgical DOM updates + reusable row pool) ----------
 let chipKeysSig = '';
-const chipEls = new Map(); // key → { btn, countEl }
-function renderChips(all) {
-  const shown = all.filter((f) => f.key === 'all' || f.key === ui.filter || f.count);
-  const sig = shown.map((f) => `${f.key}\0${f.label}\0${f.tone || ''}`).join('\n');
+function renderChips(all, chosen) {
+  const sig = all.map((f) => `${f.key}\0${f.tone || ''}`).join('\n');
   if (sig !== chipKeysSig) {
     chipKeysSig = sig;
-    chipEls.clear();
-    els.chips.innerHTML = shown.map((f) =>
-      `<button class="chip" data-action="filter" data-key="${esc(f.key)}" aria-pressed="${f.key === ui.filter}">${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${f.key === 'favorites' ? icon.starFilled : ''}${esc(f.label)}<span class="count">${f.count}</span></button>`
+    els.chips.innerHTML = all.map((f) =>
+      `<button class="chip" data-action="filter" data-key="${esc(f.key)}">${f.tone ? `<span class="dot" data-tone="${esc(f.tone)}"></span>` : ''}${esc(f.label)}</button>`
     ).join('');
-    for (const btn of els.chips.children) {
-      chipEls.set(btn.dataset.key, { btn, countEl: btn.querySelector('.count'), count: Number(btn.querySelector('.count').textContent), pressed: btn.getAttribute('aria-pressed') === 'true' });
-    }
-    return;
   }
-  for (const f of shown) {
-    const entry = chipEls.get(f.key);
-    if (!entry) continue;
-    const pressed = f.key === ui.filter;
-    if (entry.pressed !== pressed) { entry.btn.setAttribute('aria-pressed', String(pressed)); entry.pressed = pressed; }
-    if (entry.count !== f.count) { entry.countEl.textContent = String(f.count); entry.count = f.count; }
+  for (const btn of els.chips.children) {
+    const pressed = String(btn.dataset.key === chosen.key);
+    if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
   }
 }
 
@@ -445,62 +467,54 @@ let lastListPicGen = -1;
 let lastListPlaying = null;
 let lastListLoading = null;
 
-function leadHtml(index, current, playing, loading) {
+// What a tap on the row does.
+function leadHtml(current, playing, loading) {
   if (current && loading) return '<span class="spinner"></span>';
-  if (current && playing) return '<span class="equalizer"><i></i><i></i><i></i></span>';
-  return `<span class="number">${index + 1}</span>`;
+  return current && playing ? icon.pause : icon.play;
 }
+// A song that matches its source is the ordinary case, so only the other statuses show.
+const statusOf = (t) => (t.status && t.status.tone !== 'current' ? t.status : null);
 
-function rowHtml(t, index, current, playing, loading, fav, kept) {
-  return `<li class="track"${current ? ' data-current' : ''}>
+function rowHtml(t, current, playing, loading, fav, kept) {
+  const status = statusOf(t);
+  return `<li class="track"${current ? ' data-current' : ''}${kept ? ' data-kept' : ''}>
     <button class="track-main" data-action="play" data-id="${t.id}" aria-label="${esc(current && playing ? `Pause ${t.title}` : `Play ${t.title} by ${t.byline}`)}">
-      <span class="lead">${leadHtml(index, current, playing, loading)}</span>${faces(t)}
-      <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span>${t.status ? `<span class="status" title="${esc(t.status.detail || '')}"><span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}</span>` : ''}</span></span>
+      <span class="lead">${leadHtml(current, playing, loading)}</span>${faces(t)}
+      <span class="copy"><span class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span>${status ? `<span class="status" title="${esc(status.detail || '')}"><span class="dot" data-tone="${esc(status.tone)}"></span>${esc(status.label)}</span>` : ''}</span></span>
     </button>
-    ${kept ? `<span class="kept" title="On this phone">${icon.onPhone}</span>` : ''}
     <button class="icon star" data-action="favorite" data-id="${t.id}" aria-pressed="${fav}" aria-label="${fav ? `Remove ${esc(t.title)} from favorites` : `Add ${esc(t.title)} to favorites`}">${fav ? icon.starFilled : icon.star}</button>
     <button class="icon more" data-action="more" data-id="${t.id}" aria-haspopup="dialog" aria-label="More for ${esc(t.title)}">${icon.more}</button>
   </li>`;
 }
 
-function indexRow(li, t, index, current, playing, loading, fav, kept) {
+function indexRow(li, t, current, playing, loading, fav, kept) {
   const mainBtn = li.firstElementChild;
   const leadEl = mainBtn.firstElementChild;
   const facesEl = leadEl.nextElementSibling;
   const starBtn = li.lastElementChild.previousElementSibling;
-  const keptEl = mainBtn.nextElementSibling === starBtn ? null : mainBtn.nextElementSibling;
-  const row = { li, t, mainBtn, leadEl, facesEl, keptEl, starBtn, index, current, playing, loading, fav, kept, picVer: picGen };
+  const row = { li, t, mainBtn, leadEl, facesEl, starBtn, current, playing, loading, fav, kept, picVer: picGen };
   rowPool.set(t.id, row);
   return row;
 }
 
 const rowTemplate = document.createElement('template');
-function createRow(t, index, current, playing, loading, fav, kept) {
-  rowTemplate.innerHTML = rowHtml(t, index, current, playing, loading, fav, kept);
-  return indexRow(rowTemplate.content.firstElementChild, t, index, current, playing, loading, fav, kept);
+function createRow(t, current, playing, loading, fav, kept) {
+  rowTemplate.innerHTML = rowHtml(t, current, playing, loading, fav, kept);
+  return indexRow(rowTemplate.content.firstElementChild, t, current, playing, loading, fav, kept);
 }
 
-function patchRowPlayState(row, index, current, playing, loading) {
-  const leadChanged = row.current !== current
-    || (current && (row.playing !== playing || row.loading !== loading))
-    || row.index !== index;
+function patchRowPlayState(row, current, playing, loading) {
   if (row.current !== current) {
     if (current) row.li.setAttribute('data-current', '');
     else row.li.removeAttribute('data-current');
   }
-  if (leadChanged) {
-    if (!current && !row.current && row.leadEl.firstElementChild?.className === 'number') {
-      row.leadEl.firstElementChild.textContent = String(index + 1);
-    } else {
-      row.leadEl.innerHTML = leadHtml(index, current, playing, loading);
-    }
-  }
+  const lead = leadHtml(current, playing, loading);
+  if (lead !== leadHtml(row.current, row.playing, row.loading)) row.leadEl.innerHTML = lead;
   const wasPlaying = row.current && row.playing;
   const isPlaying = current && playing;
   if (wasPlaying !== isPlaying) {
     row.mainBtn.setAttribute('aria-label', isPlaying ? `Pause ${row.t.title}` : `Play ${row.t.title} by ${row.t.byline}`);
   }
-  row.index = index;
   row.current = current;
   row.playing = playing;
   row.loading = loading;
@@ -517,17 +531,7 @@ function patchRowFav(row, fav) {
 function patchRowKept(row, kept) {
   if (row.kept === kept) return;
   row.kept = kept;
-  if (kept) {
-    const span = document.createElement('span');
-    span.className = 'kept';
-    span.title = 'On this phone';
-    span.innerHTML = icon.onPhone;
-    row.li.insertBefore(span, row.starBtn);
-    row.keptEl = span;
-  } else if (row.keptEl) {
-    row.keptEl.remove();
-    row.keptEl = null;
-  }
+  row.li.toggleAttribute('data-kept', kept); // with no connection, the others are dimmed
 }
 
 function patchRowFaces(row) {
@@ -547,8 +551,8 @@ function sameIds(list) {
 
 let lastEmptyHidden = null, lastEmptyText = '';
 function renderList(view = visible()) {
-  const { all, list } = view;
-  renderChips(all);
+  const { all, chosen, list } = view;
+  renderChips(all, chosen);
 
   const heard = sync.heard();
   const heardGen = sync.version();
@@ -562,11 +566,11 @@ function renderList(view = visible()) {
     if (nowId !== prevCurrentId || playing !== lastListPlaying || loading !== lastListLoading) {
       if (prevCurrentId && prevCurrentId !== nowId) {
         const oldRow = rowPool.get(prevCurrentId);
-        if (oldRow) patchRowPlayState(oldRow, oldRow.index, false, false, false);
+        if (oldRow) patchRowPlayState(oldRow, false, false, false);
       }
       if (nowId) {
         const curRow = rowPool.get(nowId);
-        if (curRow) patchRowPlayState(curRow, curRow.index, true, playing, loading);
+        if (curRow) patchRowPlayState(curRow, true, playing, loading);
       }
       prevCurrentId = nowId;
       lastListPlaying = playing;
@@ -597,13 +601,13 @@ function renderList(view = visible()) {
     }
   } else if (rowPool.size === 0 && list.length > 0) {
     // Cold initial render: parse all rows in one native innerHTML batch, then index into rowPool.
-    els.tracks.innerHTML = list.map((t, i) =>
-      rowHtml(t, i, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id))
+    els.tracks.innerHTML = list.map((t) =>
+      rowHtml(t, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id))
     ).join('');
     const children = els.tracks.children;
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
-      indexRow(children[i], t, i, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id));
+      indexRow(children[i], t, nowId === t.id, playing, loading, !!heard.get(t.name)?.favorite, ui.offline.has(t.id));
     }
     renderedIds = list.map((t) => t.id);
     prevCurrentId = nowId;
@@ -624,9 +628,9 @@ function renderList(view = visible()) {
       const kept = ui.offline.has(t.id);
       let row = rowPool.get(t.id);
       if (!row) {
-        row = createRow(t, i, isCur, playing, loading, fav, kept);
+        row = createRow(t, isCur, playing, loading, fav, kept);
       } else {
-        patchRowPlayState(row, i, isCur, playing, loading);
+        patchRowPlayState(row, isCur, playing, loading);
         patchRowFav(row, fav);
         patchRowKept(row, kept);
         patchRowFaces(row);
@@ -645,7 +649,7 @@ function renderList(view = visible()) {
 
   const emptyHidden = !!list.length || !tracks.length;
   if (emptyHidden !== lastEmptyHidden) { els.empty.hidden = emptyHidden; lastEmptyHidden = emptyHidden; }
-  const emptyText = ui.search ? `Nothing matches “${ui.search}”.` : 'No songs here.';
+  const emptyText = ui.search.trim() ? `No songs match “${ui.search.trim()}”` : chosen.none || 'No songs';
   if (emptyText !== lastEmptyText) { els.empty.textContent = emptyText; lastEmptyText = emptyText; }
 }
 
@@ -724,33 +728,30 @@ function renderSheet() {
 
 function mountPlayerSheet(sheet) {
   sheetKind = 'player';
+  ui.queueShown = 20;
   settingsEls = null;
   sheet.innerHTML = `<div class="sheet-body player-sheet">
-    <div class="grabber" aria-hidden="true"></div>
-    <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button><span class="eyebrow"></span><span class="spacer"></span></div>
+    <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button></div>
     <div class="now"><span class="faces large" aria-hidden="true"></span>
-      <div class="now-copy"><h2></h2><p class="now-artist"></p><p class="status" hidden></p><p class="fine"></p></div>
+      <div class="now-copy"><h2></h2><p class="now-artist"></p><p class="now-status" hidden></p></div>
       <button class="icon star big" data-action="favorite"></button>
     </div>
     <p class="problem" hidden></p>
     <div class="seek-row"><span id="timeAt" class="time">0:00</span><input id="seek" type="range" min="0" step="0.1" aria-label="Position"><span id="timeLeft" class="time">–:––</span></div>
     <div class="controls">
-      <button class="icon" id="shuffleBtn" data-action="shuffle">${icon.shuffle}</button>
+      <button class="icon" id="shuffleBtn" data-action="shuffle" aria-label="Shuffle">${icon.shuffle}</button>
       <button class="icon big" data-action="previous" aria-label="Previous">${icon.previous}</button>
       <button class="icon huge primary" id="sheetToggle" data-action="toggle"></button>
       <button class="icon big" data-action="next" aria-label="Next">${icon.next}</button>
       <button class="icon" id="repeatBtn" data-action="repeat"></button>
     </div>
-    <h3>Up next</h3>
-    <div class="up-next-wrap"></div>
+    <section class="queue" hidden><h3>Queue</h3><ol class="up-next"></ol><button data-action="moreQueue">Show more</button></section>
   </div>`;
   playerEls = {
-    eyebrow: sheet.querySelector('.eyebrow'),
     nowFaces: sheet.querySelector('.now .faces'),
     title: sheet.querySelector('.now h2'),
     artist: sheet.querySelector('.now-artist'),
-    status: sheet.querySelector('.now .status'),
-    fine: sheet.querySelector('.now .fine'),
+    status: sheet.querySelector('.now-status'),
     favBtn: sheet.querySelector('.now .star'),
     problem: sheet.querySelector('p.problem'),
     timeAt: $('timeAt'),
@@ -759,7 +760,9 @@ function mountPlayerSheet(sheet) {
     shuffleBtn: $('shuffleBtn'),
     toggleBtn: $('sheetToggle'),
     repeatBtn: $('repeatBtn'),
-    upNextWrap: sheet.querySelector('.up-next-wrap'),
+    queue: sheet.querySelector('.queue'),
+    queueList: sheet.querySelector('.up-next'),
+    queueMore: sheet.querySelector('[data-action="moreQueue"]'),
     last: {},
   };
   const seek = playerEls.seek;
@@ -780,14 +783,12 @@ function artistHtml(t) {
   return t.singers.map((s) => `<button class="link" data-action="singer" data-singer="${esc(lib.singerName(s))}" aria-label="All songs by ${esc(lib.singerName(s))}">${esc(s)}</button>`).join(' &amp; ');
 }
 
-function upNextRow(u, queued) {
-  const ready = player.ready(u.id) || ui.offline.has(u.id);
-  return `<li data-id="${u.id}"><button class="up-main" data-action="jump" data-id="${u.id}" aria-label="Play ${esc(u.title)} now">${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta">${queued ? '<span class="queued">Queued</span>' : ''}<span class="artist">${esc(u.byline)}</span></span></span>${ready ? `<span class="kept" title="Ready">${icon.onPhone}</span>` : ''}</button>
-    <button class="icon" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from Up next">${icon.close}</button>
+function upNextRow(u) {
+  return `<li data-id="${u.id}"><button class="up-main" data-action="jump" data-id="${u.id}" aria-label="Play ${esc(u.title)} by ${esc(u.byline)}"><span class="lead">${icon.play}</span>${faces(u)}<span class="copy"><span class="title">${esc(u.title)}</span><span class="meta"><span class="artist">${esc(u.byline)}</span></span></span></button>
+    <button class="icon" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from the queue">${icon.close}</button>
     <button class="icon grip" aria-label="Move ${esc(u.title)}: drag, or use the up and down arrow keys">${icon.grip}</button></li>`;
 }
 
-const UP_NEXT_SHOWN = 100;
 function renderPlayerSheet(sheet) {
   const t = player.current();
   if (!t) { ui.sheet = null; renderSheet(); return; }
@@ -798,26 +799,20 @@ function renderPlayerSheet(sheet) {
   const heard = sync.heard().get(t.name);
   const fav = !!heard?.favorite;
 
-  const eyebrow = t.folder || ui.folder?.name || 'Now playing';
-  if (last.eyebrow !== eyebrow) { p.eyebrow.textContent = eyebrow; last.eyebrow = eyebrow; }
-
   const facesKey = `${t.id}:${picGen}`;
   if (last.facesKey !== facesKey) { p.nowFaces.innerHTML = faceItems(t); last.facesKey = facesKey; }
 
   if (last.trackId !== t.id || last.title !== t.title) { p.title.textContent = t.title; last.title = t.title; }
   if (last.trackId !== t.id || last.artist !== t.byline) { p.artist.innerHTML = artistHtml(t); last.artist = t.byline; }
 
-  const statusKey = t.status ? `${t.status.tone}\0${t.status.label}\0${t.status.detail || ''}` : '';
+  const status = statusOf(t);
+  const statusKey = status ? `${status.tone}\0${status.label}\0${status.detail || ''}` : '';
   if (last.statusKey !== statusKey) {
     last.statusKey = statusKey;
-    p.status.hidden = !t.status;
-    if (t.status) {
-      p.status.innerHTML = `<span class="dot" data-tone="${esc(t.status.tone)}"></span>${esc(t.status.label)}${t.status.detail ? ` · ${esc(t.status.detail)}` : ''}`;
-    }
+    p.status.hidden = !status;
+    const label = status && `<span class="dot" data-tone="${esc(status.tone)}"></span>${esc(status.label)}`;
+    p.status.innerHTML = !status ? '' : status.detail ? `<button class="status" data-tip="${esc(status.detail)}">${label}${icon.info}</button>` : `<span class="status">${label}</span>`;
   }
-
-  const fine = `${heard?.plays ? `${heard.plays} ${heard.plays === 1 ? 'play' : 'plays'}` : 'Not played yet'}${ui.offline.has(t.id) ? ' · On this phone' : ''}`;
-  if (last.fine !== fine) { p.fine.textContent = fine; last.fine = fine; }
 
   if (last.favId !== t.id || last.fav !== fav) {
     p.favBtn.dataset.id = t.id;
@@ -839,7 +834,6 @@ function renderPlayerSheet(sheet) {
 
   if (last.shuffle !== s.shuffle) {
     p.shuffleBtn.setAttribute('aria-pressed', String(s.shuffle));
-    p.shuffleBtn.setAttribute('aria-label', s.shuffle ? 'Shuffle on' : 'Shuffle off');
     last.shuffle = s.shuffle;
   }
 
@@ -859,118 +853,99 @@ function renderPlayerSheet(sheet) {
 
   last.trackId = t.id;
   if (ui.sorting) return; // the list under the finger stays as it is until the drop
-  const upNext = player.upNext(UP_NEXT_SHOWN);
-  const queued = player.queuedCount();
-  const more = player.upNextCount() - upNext.length;
-  const upNextKey = `${s.repeat}|${picGen}|${queued}|${more}|${upNext.map((u) => `${u.id}:${player.ready(u.id) || ui.offline.has(u.id) ? 1 : 0}`).join(',')}`;
+  const upNext = player.upNext(ui.queueShown);
+  const more = player.upNextCount() > upNext.length;
+  const upNextKey = `${picGen}|${more}|${upNext.map((u) => u.id).join(',')}`;
   if (last.upNextKey !== upNextKey) {
     last.upNextKey = upNextKey;
-    p.upNextWrap.innerHTML = upNext.length
-      ? `<ol class="up-next">${upNext.map((u, i) => upNextRow(u, i < queued)).join('')}</ol>${more > 0 ? `<p class="fine">And ${count(more, 'more song')}.</p>` : ''}`
-      : `<p class="fine">${s.repeat === 'all' ? 'The list starts again after this song.' : 'This is the last song.'}</p>`;
+    p.queue.hidden = !upNext.length;
+    p.queueList.innerHTML = upNext.map(upNextRow).join('');
+    p.queueMore.hidden = !more;
   }
 }
 
+const tipButton = (about) => `<button class="icon tip-button" aria-label="About ${about}">${icon.info}</button>`;
 function mountSettings(sheet) {
   sheetKind = 'settings';
   playerEls = null;
   sheet.innerHTML = `<div class="sheet-body settings">
-    <div class="sheet-head"><h2>Settings</h2><span class="spacer"></span><button class="icon" data-action="closeSheet" aria-label="Close settings">${icon.close}</button></div>
-    <section><h3>Google account</h3>
-      <p class="set-account"></p>
-      <div class="row set-account-row"></div>
+    <div class="sheet-head"><h2>Settings</h2><button class="icon" data-action="closeSheet" aria-label="Close settings">${icon.close}</button></div>
+    ${drive.configured ? `<section><h3>Google account${tipButton('signing in')}</h3>
+      <div class="row set-account"></div>
+      <p class="problem" data-at="account" role="alert" hidden></p>
     </section>
-    <section><h3>Music folder</h3>
-      <p class="set-folder"></p>
-      <form data-form="folder" class="row"><input name="folder" placeholder="Folder name or link" autocomplete="off"><button>Change</button></form>
+    <section><h3>Music folder${tipButton('the music folder')}</h3>
+      ${folderForm('<button disabled>Change folder</button>')}
+      <p class="problem" data-at="folder" role="alert" hidden></p>
+    </section>` : ''}
+    ${offline.usable ? `<section><h3>Downloads</h3>
+      <label class="toggle">Download songs as they play<input type="checkbox" data-action="keep"></label>
+      <div class="stack set-downloads"></div>
+      <p class="problem" data-at="downloads" role="alert" hidden></p>
+    </section>` : ''}
+    <section><h3>Troubleshooting</h3>
+      <div class="stack"><button data-action="copyLog">Copy log</button></div>
     </section>
-    <section><h3>Songs on this phone</h3>
-      <label class="toggle"><input type="checkbox" data-action="keep"> Keep songs on this phone after playing them</label>
-      <p class="set-offline"></p>
-      <p class="fine" id="usage"></p>
-      <div class="row set-offline-row"></div>
-    </section>
-    <section><h3>Favorites and plays</h3>
-      <p class="set-sync"></p>
-    </section>
-    <section><h3>Diagnostics</h3>
-      <p class="fine">While you’re signed in, this log saves itself to “${esc(appFolderName)}” as log-${esc(sync.device)}.txt.</p>
-      <div class="row"><button data-action="saveLog">Save log now</button><button data-action="copyLog">Copy log</button></div>
-      <pre class="log"></pre>
-    </section>
-    <p class="fine">Listen version ${VERSION}${demo ? ' · demo' : ''} · <a href="https://github.com/KolibreKrit/listen" target="_blank" rel="noopener">source</a></p>
+    <div class="about"><span>Version ${VERSION}</span><a class="button icon" href="https://github.com/KolibreKrit/listen" target="_blank" rel="noopener" aria-label="Source code on GitHub">${icon.github}</a></div>
   </div>`;
+  const [accountTip, folderTip] = sheet.querySelectorAll('.tip-button');
   settingsEls = {
     account: sheet.querySelector('.set-account'),
-    accountRow: sheet.querySelector('.set-account-row'),
-    folder: sheet.querySelector('.set-folder'),
+    folder: sheet.querySelector('input[name="folder"]'),
+    folderTip,
     keepCheck: sheet.querySelector('input[data-action="keep"]'),
-    offline: sheet.querySelector('.set-offline'),
-    usage: $('usage'),
-    offlineRow: sheet.querySelector('.set-offline-row'),
-    syncInfo: sheet.querySelector('.set-sync'),
-    logPre: sheet.querySelector('.log'),
+    downloads: sheet.querySelector('.set-downloads'),
+    problems: sheet.querySelectorAll('.problem'),
     last: {},
   };
+  if (accountTip) accountTip.dataset.tip = 'Google asks you to sign in again every hour. Downloaded songs play without signing in.';
+  settingsEls.folder?.addEventListener('input', folderEdited);
 }
-
-function renderUsage() {
-  offline.usage().then((usage) => {
-    if (usage && sheetKind === 'settings' && settingsEls?.usage) {
-      settingsEls.usage.textContent = `This site uses ${lib.megabytes(usage.used)} of the space your browser allows it.`;
-    }
-  });
+// Change folder waits for a different folder to change to.
+function folderEdited() {
+  const input = settingsEls.folder, text = input.value.trim();
+  input.form.querySelector('button').disabled = !text || text === ui.folder?.name;
 }
 
 function renderSettings(sheet) {
   if (sheetKind !== 'settings' || !settingsEls) mountSettings(sheet);
   const s = settingsEls, last = s.last;
-  const email = store.get('email', null);
-  const authed = drive.authed();
 
-  const accountText = authed
-    ? `Signed in${email ? ` as ${email}` : ''}. Sign-in lasts until ${time(drive.expiresAt())}; after that, the next song that isn’t on this phone asks you to sign in again.`
-    : `Not signed in${email ? ` (last: ${email})` : ''}.`;
-  if (last.accountText !== accountText) { s.account.textContent = accountText; last.accountText = accountText; }
-  if (last.authed !== authed) {
-    s.accountRow.innerHTML = authed ? '<button data-action="signOut">Sign out</button>' : '<button class="primary" data-action="signIn">Sign in with Google</button>';
-    last.authed = authed;
+  if (drive.configured) {
+    const accountHtml = drive.authed()
+      ? `${icon.google}<span class="account-name">${esc(store.get('email', null) || 'Signed in')}</span><button data-action="signOut">Sign out</button>`
+      : googleButton;
+    if (last.accountHtml !== accountHtml) { s.account.innerHTML = accountHtml; last.accountHtml = accountHtml; }
+
+    const folder = ui.folder?.name || '';
+    if (last.folder !== folder) { s.folder.value = folder; last.folder = folder; folderEdited(); }
+    s.folderTip.dataset.tip = 'Any Google Drive folder of MP3s works.'
+      + (allTracks.some((t) => t.other) && ui.otherFolder ? ` ${playlistName('other')} are the rest of “${ui.otherFolder.name}”.` : '');
   }
 
-  const folderHtml = `${ui.folder ? `Playing <strong>${esc(ui.folder.name)}</strong>.` : 'No folder chosen yet.'}${ui.otherFiles.length && ui.otherFolder && otherSongs ? ` Other songs are everything else in <strong>${esc(ui.otherFolder.name)}</strong> and the folders inside it.` : ''} Any Google Drive folder of MP3s works.`;
-  if (last.folderHtml !== folderHtml) { s.folder.innerHTML = folderHtml; last.folderHtml = folderHtml; }
-
-  s.keepCheck.checked = ui.keep;
-
-  const offKey = `${tracksGen}:${offlineGen}`;
-  if (last.offKey !== offKey) {
-    last.offKey = offKey;
-    renderUsage();
-    let keptCount = 0, keptBytes = 0, allBytes = 0;
+  if (offline.usable) {
+    s.keepCheck.checked = ui.keep;
+    const nowId = player.current()?.id; // removing downloads leaves the song that's on
     const missing = { main: 0, other: 0 };
+    let removable = 0;
     for (const t of allTracks) {
-      allBytes += t.bytes;
-      if (ui.offline.has(t.id)) { keptCount++; keptBytes += t.bytes; }
-      else missing[t.other ? 'other' : 'main'] += t.bytes || 1;
+      if (!ui.offline.has(t.id)) missing[t.other ? 'other' : 'main'] += t.bytes || 1;
+      else if (t.id !== nowId) removable += t.bytes || 1;
     }
-    last.keptCount = keptCount;
-    last.missing = missing;
-    s.offline.textContent = `${keptCount} of ${allTracks.length} songs on this phone (${lib.megabytes(keptBytes)} of ${lib.megabytes(allBytes)}). Songs on this phone play with no connection and no sign-in.`;
+    const size = (bytes) => (bytes >= 1024 ? ` (${lib.megabytes(bytes)})` : ''); // Drive didn't say how big
+    const d = ui.downloading;
+    const downloadsHtml = ['main', 'other'].map((k) => (d?.key === k
+      ? `<button data-action="stopDownload">Stop downloading (${d.done} of ${d.total})</button>`
+      : missing[k] ? `<button data-action="downloadAll" data-key="${k}"${d ? ' disabled' : ''}>Download ${esc(playlistName(k))}${size(missing[k])}</button>` : '')).join('')
+      + (removable ? `<button data-action="forgetAll"${d ? ' disabled' : ''}>Remove downloads${size(removable)}</button>` : '');
+    if (last.downloadsHtml !== downloadsHtml) { s.downloads.innerHTML = downloadsHtml; last.downloadsHtml = downloadsHtml; }
   }
 
-  const d = ui.downloading;
-  const dlHtml = d
-    ? `<span>Downloading ${d.done} of ${d.total}…</span><button data-action="stopDownload">Stop</button>`
-    : `${(allTracks.some((t) => t.other) ? ['main', 'other'] : ['main']).map((k) =>
-      `<button data-action="downloadAll" data-key="${k}" ${last.missing[k] ? '' : 'disabled'}>Download ${esc(playlistName(k))}${last.missing[k] > 1 ? ` (${lib.megabytes(last.missing[k])})` : ''}</button>`).join('')}<button data-action="forgetAll" ${last.keptCount ? '' : 'disabled'}>Remove all from this phone</button>`;
-  if (last.dlHtml !== dlHtml) { s.offlineRow.innerHTML = dlHtml; last.dlHtml = dlHtml; }
-
-  const extras = sync.extras();
-  const syncText = `Saved to your Google Drive in the private folder “${appFolderName}”, one file per device${sync.pending() ? '. Some changes are waiting to be saved' : ''}.${extras ? ` Includes extras from ${extras.source || 'a companion app'}, updated ${dateTimeFmt.format(new Date(extras.generated_at))}.` : ''}`;
-  if (last.syncText !== syncText) { s.syncInfo.textContent = syncText; last.syncText = syncText; }
-
-  const logText = diag.recent(30).join('\n');
-  if (last.logText !== logText) { s.logPre.textContent = logText; last.logText = logText; }
+  for (const p of s.problems) {
+    const text = ui.errorAt === p.dataset.at && ui.error || '';
+    if (p.textContent !== text) p.textContent = text;
+    p.hidden = !text;
+  }
 }
 
 // ---------- Song menu, messages and singers ----------
@@ -982,14 +957,33 @@ function toast(text) {
   toastTimer = setTimeout(() => els.toast.classList.remove('shown'), 2600);
 }
 
+// An explanation that shows next to its button, on a tap or under a mouse.
+let tipFor = null;
+function showTip(button) {
+  tipFor = button;
+  els.tip.textContent = button.dataset.tip;
+  els.tip.hidden = false;
+  const at = button.getBoundingClientRect(), tip = els.tip.getBoundingClientRect();
+  const below = at.bottom + 6;
+  els.tip.style.left = `${Math.max(16, Math.min(at.left, innerWidth - tip.width - 16))}px`;
+  els.tip.style.top = `${below + tip.height > innerHeight - 16 ? at.top - tip.height - 6 : below}px`;
+}
+function hideTip() { tipFor = null; els.tip.hidden = true; }
+document.addEventListener('pointerover', (e) => {
+  if (e.pointerType !== 'mouse') return;
+  const button = e.target.closest?.('[data-tip]');
+  if (button) showTip(button); else if (tipFor) hideTip();
+});
+els.sheet.addEventListener('scroll', hideTip, { passive: true });
+
 function openMenu(t) {
   const item = (action, svg, label, extra = '') => `<button data-action="${action}" data-id="${t.id}" ${extra}>${svg}<span>${esc(label)}</span></button>`;
-  const songsBy = (name) => allTracks.filter((x) => x.people.some((p) => lib.sameSinger(p, name))).length;
-  const people = t.people.filter((name) => !ui.singer || !lib.sameSinger(name, ui.singer));
+  const more = (name) => allTracks.some((x) => x !== t && x.people.some((p) => lib.sameSinger(p, name)));
+  const people = t.people.filter((name) => more(name) && !(ui.singer && lib.sameSinger(name, ui.singer)));
   els.menu.innerHTML = `<div class="menu-head">${faces(t)}<span class="copy"><span id="menuTitle" class="title">${esc(t.title)}</span><span class="meta"><span class="artist">${esc(t.byline)}</span></span></span></div>
     ${item('playNext', icon.playNext, 'Play next')}
     ${item('addToQueue', icon.queueAdd, 'Add to queue')}
-    ${people.map((name) => item('singer', icon.singer, `All songs by ${name} (${songsBy(name)})`, `data-singer="${esc(name)}"`)).join('')}
+    ${people.map((name) => item('singer', icon.singer, `All songs by ${name}`, `data-singer="${esc(name)}"`)).join('')}
     <button class="menu-cancel" data-action="closeMenu">Cancel</button>`;
   els.menu.showModal();
 }
@@ -1005,23 +999,19 @@ function enqueue(id, next) {
 }
 
 // A singer's songs are a step in the browser's history, so the phone's back gesture leaves them.
-let beforeSinger = null; // the search, filter and place in the list to go back to
-function showSinger(name) {
-  const leaving = ui.singer && !name;
-  ui.singer = name;
-  const back = leaving ? beforeSinger : null;
-  ui.search = els.search.value = back?.search || '';
-  ui.filter = back?.filter || 'all';
+function showView(view, top = 0) {
+  Object.assign(ui, view);
+  els.search.value = ui.search;
+  els.sort.value = ui.sort;
   showPlaylist();
   render();
-  const top = back?.top || 0;
   scrollTo(0, top);
   requestAnimationFrame(() => scrollTo(0, top)); // after the browser restores its own idea of the place
 }
 window.addEventListener('popstate', () => {
+  clearTimeout(addressTimer);
   els.menu.close();
-  const name = history.state?.singer || null;
-  if (name !== ui.singer) showSinger(name);
+  showView(readAddress(), history.state?.top);
 });
 
 // ---------- Actions ----------
@@ -1031,27 +1021,30 @@ const actions = {
   closeMenu() { els.menu.close(); },
   playNext(el) { enqueue(el.dataset.id, true); },
   addToQueue(el) { enqueue(el.dataset.id, false); },
-  dequeue(el) {
-    const t = byId(el.dataset.id);
-    player.dequeue(el.dataset.id);
-    if (t) toast(`“${t.title}” removed from Up next`);
-  },
+  dequeue(el) { player.dequeue(el.dataset.id); },
+  moreQueue() { ui.queueShown += 50; renderSheet(); },
   singer(el) {
     const name = el.dataset.singer;
     els.menu.close();
     if (ui.sheet) { ui.sheet = null; renderSheet(); }
     if (ui.singer && lib.sameSinger(ui.singer, name)) return;
-    if (ui.singer) history.replaceState({ singer: name }, '');
-    else { beforeSinger = { search: ui.search, filter: ui.filter, top: scrollY }; history.pushState({ singer: name }, ''); }
-    showSinger(name);
+    const from = ui.singer;
+    if (!from) saveAddress({ ...history.state, top: scrollY }); // the place in the list to come back to
+    showView({ singer: name, search: '', filter: 'all' });
+    if (from) saveAddress(); else history.pushState({ inside: true }, '', address());
   },
-  closeSinger() { history.back(); },
+  closeSinger() {
+    if (history.state?.inside) { history.back(); return; }
+    showView({ singer: null, search: '', filter: 'all' }); // opened from a link: there's no list to go back to
+    saveAddress();
+  },
   playlist(el) {
     ui.playlist = el.dataset.key;
     store.set('playlist', ui.playlist);
     ui.filter = 'all'; // the other playlist may not have the chosen filter
     showPlaylist();
     render();
+    saveAddress();
   },
   play(el) {
     const t = byId(el.dataset.id);
@@ -1064,7 +1057,7 @@ const actions = {
     const t = byId(el.dataset.id);
     if (t) sync.favorite(t, !sync.heard().get(t.name)?.favorite);
   },
-  filter(el) { ui.filter = ui.filter === el.dataset.key && el.dataset.key !== 'all' ? 'all' : el.dataset.key; const v = visible(); renderHead(v); renderList(v); },
+  filter(el) { ui.filter = ui.filter === el.dataset.key && el.dataset.key !== 'all' ? 'all' : el.dataset.key; renderView(); saveAddress(); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
   shuffleAll() {
     const ids = visible().list.map((t) => t.id);
@@ -1080,9 +1073,9 @@ const actions = {
   openPlayer() { ui.sheet = 'player'; renderSheet(); renderTime(); },
   openSettings() { ui.sheet = 'settings'; renderSheet(); },
   closeSheet() { ui.sheet = null; renderSheet(); },
-  signIn() { ui.error = null; withDrive(null, () => render()); },
+  signIn() { fail(null); withDrive(null, () => render(), 'account'); },
   signOut() { drive.signOut(); log('Signed out'); render(); },
-  dismiss() { ui.error = null; renderBanners(); },
+  dismiss() { fail(null); renderBanners(); },
   async reload() {
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
@@ -1101,20 +1094,23 @@ const actions = {
     await offline.forgetSongs(keep);
     ui.offline = await offline.songs(allTracks);
     offlineGen++;
-    log('Removed songs from this phone');
+    log('Removed the downloaded songs');
     render();
   },
-  downloadAll(el) { const key = el.dataset.key; withDrive(null, () => downloadAll(key)); },
+  downloadAll(el) { const key = el.dataset.key; withDrive(null, () => downloadAll(key), 'downloads'); },
   stopDownload() { ui.downloading?.stop(); },
-  saveLog() { withDrive(null, () => diag.save().then(() => { ui.error = null; log('Saved the log to Drive'); })); },
-  copyLog() { navigator.clipboard?.writeText(diag.text()).then(() => log('Copied the log')); },
+  copyLog() {
+    Promise.resolve(navigator.clipboard?.writeText(diag.text()) ?? Promise.reject())
+      .then(() => toast('Log copied'), () => toast('Couldn’t copy the log'));
+  },
 };
 
 async function downloadAll(key) {
   const missing = inPlaylist(key).filter((t) => !ui.offline.has(t.id));
   let stopped = false;
   let controller = null;
-  ui.downloading = { done: 0, total: missing.length, stop: () => { stopped = true; controller?.abort(); } };
+  fail(null);
+  ui.downloading = { key, done: 0, total: missing.length, stop: () => { stopped = true; controller?.abort(); } };
   await offline.persist();
   render();
   for (const t of missing) {
@@ -1126,7 +1122,7 @@ async function downloadAll(key) {
       offlineGen++;
     } catch (error) {
       if (error.name === 'AbortError') break;
-      ui.error = error instanceof SignInNeeded ? 'Sign-in ran out during the download. Sign in and choose Download again.' : `Stopped downloading at “${t.title}”: ${error.message}`;
+      fail(error instanceof SignInNeeded ? 'Signed out of Google. Sign in and download again.' : `Couldn’t download “${t.title}”: ${error.message}`, 'downloads');
       break;
     } finally {
       controller = null;
@@ -1134,7 +1130,7 @@ async function downloadAll(key) {
     ui.downloading.done += 1;
     render();
   }
-  log(`Downloaded ${ui.downloading.done} of ${missing.length} songs to this phone`);
+  log(`Downloaded ${ui.downloading.done} of ${missing.length} songs`);
   ui.downloading = null;
   render();
 }
@@ -1153,6 +1149,9 @@ reorder(els.sheet, {
 els.menu.addEventListener('click', (event) => { if (event.target === els.menu) els.menu.close(); }); // a tap outside it
 
 document.addEventListener('click', (event) => {
+  const tip = event.target.closest('[data-tip]');
+  if (tip) { showTip(tip); return; }
+  hideTip();
   const el = event.target.closest('[data-action]');
   if (!el || el.tagName === 'INPUT') return;
   event.preventDefault();
@@ -1168,6 +1167,7 @@ document.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = new FormData(form).get('folder')?.toString().trim();
   if (!text) return;
+  fail(null);
   withDrive(null, async () => {
     try {
       ui.folder = await drive.findFolder(text);
@@ -1177,16 +1177,24 @@ document.addEventListener('submit', (event) => {
       ui.refreshedAt = 0;
       await refresh();
     } catch (error) {
-      ui.error = error.message;
+      fail(error.message, 'folder');
       render();
     }
-  });
+  }, 'folder');
 });
-els.search.addEventListener('input', (e) => { ui.search = e.target.value; const v = visible(); renderHead(v); renderList(v); });
-els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; ui.search = ''; const v = visible(); renderHead(v); renderList(v); } });
+function renderView() { const v = visible(); renderHead(v); renderList(v); }
+function searchFor(text) {
+  ui.search = text;
+  renderView();
+  clearTimeout(addressTimer);
+  addressTimer = setTimeout(saveAddress, 300); // Safari limits how often a page may change its address
+}
+els.search.value = ui.search;
+els.search.addEventListener('input', (e) => searchFor(e.target.value));
+els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.target.value = ''; searchFor(''); } });
 els.sort.innerHTML = lib.SORTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
 els.sort.value = ui.sort;
-els.sort.addEventListener('change', (e) => { ui.sort = e.target.value; store.set('sort', ui.sort); const v = visible(); renderHead(v); renderList(v); });
+els.sort.addEventListener('change', (e) => { ui.sort = e.target.value; store.set('sort', ui.sort); renderView(); saveAddress(); });
 els.playAll.innerHTML = `${icon.play}<span>Play</span>`;
 els.shuffleAll.innerHTML = `${icon.shuffle}<span>Shuffle</span>`;
 els.settingsBtn.innerHTML = icon.settings;
@@ -1196,6 +1204,7 @@ els.barNext.innerHTML = icon.next;
 document.querySelector('.search-icon').innerHTML = icon.search;
 document.addEventListener('keydown', (e) => {
   if (els.menu.open) return; // it closes itself
+  if (e.key === 'Escape' && tipFor) { hideTip(); return; }
   if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; renderSheet(); }
   if (e.key === ' ' && e.target === document.body) { e.preventDefault(); actions.toggle(); }
 });

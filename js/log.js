@@ -8,7 +8,6 @@ const when = (t) => fmt.format(t);
 export function createLog() {
   let lines = store.get('log', []);
   let drive = null, device = '', fileId = store.get('logFile', null), timer = null, flushTimer = null, dirty = false, saving = Promise.resolve();
-  const listeners = new Set();
 
   const text = () => lines.map((l) => `${when(l.t)} · ${l.screen} · ${l.message}`).join('\n') + '\n';
 
@@ -34,7 +33,6 @@ export function createLog() {
     if (lines.length > 500) lines = lines.slice(-500);
     dirty = true;
     if (!flushTimer) flushTimer = setTimeout(flush, 500);
-    listeners.forEach((fn) => fn());
     clearTimeout(timer);
     timer = setTimeout(save, 5000);
   }
@@ -47,8 +45,5 @@ export function createLog() {
     attach(d, id) { drive = d; device = id; },
     save,
     text,
-    recent: (n = 40) => lines.slice(-n).reverse().map((l) => `${when(l.t)} · ${l.screen} · ${l.message}`),
-    clear() { lines = []; dirty = false; clearTimeout(flushTimer); flushTimer = null; store.set('log', lines); listeners.forEach((fn) => fn()); },
-    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   };
 }

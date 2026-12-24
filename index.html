@@ -37,16 +37,10 @@
     <header id="singerHead" class="head singer-head" hidden>
       <button id="singerBack" class="icon" data-action="closeSinger" aria-label="Back to all songs"></button>
       <span id="singerFace"></span>
-      <div class="head-copy">
-        <h1 id="singerName"></h1>
-        <p id="singerCount" class="subtitle"></p>
-      </div>
+      <h1 id="singerName"></h1>
     </header>
     <header id="mainHead" class="head">
-      <div class="head-copy">
-        <h1>Listen</h1>
-        <p id="subtitle" class="subtitle">Your music in Google Drive</p>
-      </div>
+      <h1>Listen</h1>
       <button id="refresh" class="icon" data-action="refresh" aria-label="Reload the song list"></button>
       <button id="settingsBtn" class="icon" data-action="openSettings" aria-label="Settings"></button>
     </header>
@@ -55,20 +49,25 @@
 
     <div id="playlists" class="playlists" role="group" aria-label="Playlist" hidden></div>
 
-    <div class="actions">
-      <button id="playAll" class="primary" data-action="playAll" disabled></button>
-      <button id="shuffleAll" data-action="shuffleAll" disabled></button>
+    <div id="start" class="start" hidden></div>
+
+    <div id="controls">
+      <div class="actions">
+        <button id="playAll" class="primary" data-action="playAll" disabled></button>
+        <button id="shuffleAll" data-action="shuffleAll" disabled></button>
+      </div>
+
+      <div class="tools">
+        <label class="search">
+          <span class="search-icon"></span>
+          <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search">
+        </label>
+        <select id="sort" aria-label="Sort"></select>
+      </div>
+      <div id="chips" class="chips" role="group" aria-label="Show"></div>
     </div>
 
-    <div class="tools">
-      <label class="search">
-        <span class="search-icon"></span>
-        <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Search">
-      </label>
-      <select id="sort" aria-label="Sort"></select>
-    </div>
-    <div id="chips" class="chips" role="group" aria-label="Show"></div>
-
+    <ol id="loading" class="tracks" aria-hidden="true" hidden></ol>
     <ol id="tracks" class="tracks"></ol>
     <p id="empty" class="empty" hidden></p>
   </main>
@@ -86,5 +85,6 @@
   <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
   <dialog id="menu" class="menu" aria-labelledby="menuTitle"></dialog>
   <div id="toast" class="toast" role="status"></div>
+  <div id="tip" class="tip" role="status" hidden></div>
 </body>
 </html>
