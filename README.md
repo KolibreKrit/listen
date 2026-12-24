@@ -14,15 +14,17 @@ few made-up songs and keeps nothing.
   The address keeps the view, so a reload or a shared link opens the same one. Pull the list down
   to reload it, or use Reload songs in Settings.
 - Optionally, a second playlist, **Other songs**: everything else in a bigger folder and the
-  folders inside it. Tap the playlist's name to switch. New folders show up by themselves. If a folder has the same song as a WAV and
-  as a smaller file, the smaller one is listed.
+  folders inside it. Tap the playlist's name to switch. New folders show up by themselves. If a
+  folder has the same song as a WAV and as a smaller file, the smaller one is listed.
 - Play, Shuffle, Previous/Next, repeat, seeking and a queue. Songs keep playing with the
   screen locked, the next one starts by itself, and the lock screen has Previous and Next.
 - **Play next** and **Add to queue** in each song's ⋯ menu. Queued songs play before the rest of the
   list, even if you start a different song meanwhile. The full player has a button that shows the
   queue, where you can drag songs into another order and swipe one left to remove it (with a mouse,
   use the X on its row).
-- In the full player, swipe left or right to change song and pull down to close it.
+- In the full player, swipe left or right to change song and pull down to close it. On a wide
+  screen the player stays open beside the list.
+- Going back closes the player, Settings, search or a singer's songs before it leaves the page.
 - Tap a singer in the full player, or use the ⋯ menu, to see all their songs. Different voices of
   one singer, such as "Kasane Teto AI 2" and "Kasane Teto", count as the same singer.
 - Gets the next two songs ready ahead of time and, unless you turn it off, downloads each song
