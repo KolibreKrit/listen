@@ -5,7 +5,7 @@ const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 // Swipe the song left for the next one and right for the previous one, or pull the player down to
 // close it. The first few pixels decide between a swipe and ordinary scrolling, because iOS only
 // lets a page take a touch over before it starts to scroll.
-export function swipePlayer(sheet, { active, next, previous, close }) {
+export function swipePlayer(sheet, { active, closable, next, previous, close }) {
   let s = null;
   let closing = false;
   const card = () => sheet.querySelector('.now');
@@ -26,7 +26,7 @@ export function swipePlayer(sheet, { active, next, previous, close }) {
     if (closing || !active() || e.touches.length !== 1 || e.target.closest('input, .grip')) return;
     const { clientX: x, clientY: y } = e.touches[0];
     const atEdge = x < 20 || x > innerWidth - 20; // the browser's own back and forward swipes
-    s = { x, y, dx: 0, dy: 0, axis: null, top: sheet.scrollTop <= 0 && !(e.target.closest('.queue')?.scrollTop > 0), side: !atEdge && !!e.target.closest('.now'), trail: [] };
+    s = { x, y, dx: 0, dy: 0, axis: null, top: closable() && sheet.scrollTop <= 0 && !(e.target.closest('.queue')?.scrollTop > 0), side: !atEdge && !!e.target.closest('.now'), trail: [] };
     // On the element touched, not the player: a new song can replace it under the finger, and its
     // events no longer reach the player then.
     const at = e.target, stop = new AbortController(), { signal } = stop;

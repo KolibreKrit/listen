@@ -41,6 +41,7 @@ const els = {
   barMeta: $('barMeta'),
   barToggle: $('barToggle'),
   barNext: $('barNext'),
+  player: $('player'),
   sheet: $('sheet'),
   head: $('head'),
   singerBack: $('singerBack'),
@@ -354,7 +355,7 @@ function render() {
   renderHead(view);
   renderList(view);
   renderBar();
-  renderSheet();
+  renderSheets();
   renderTime();
 }
 
@@ -672,7 +673,7 @@ function renderTime() {
     els.barProgress.style.transform = `scaleX(${share})`;
     lastShare = share;
   }
-  if (ui.sheet === 'player' && playerEls && !ui.seeking) {
+  if (playerEls && !ui.seeking) {
     const maxVal = Number.isFinite(d) ? d : 0;
     if (maxVal !== lastMax) { playerEls.seek.max = maxVal; lastMax = maxVal; }
     playerEls.seek.value = at;
@@ -685,35 +686,31 @@ function renderTime() {
 }
 
 // ---------- Persistent Sheets (Player & Settings) ----------
-let sheetKind = null; // 'player' | 'settings' | null
+// With room for it, the player stays open beside the list and `ui.sheet` is only ever Settings.
+const wide = matchMedia('(min-width: 1000px) and (min-height: 481px)');
 let playerEls = null;
 let settingsEls = null;
+const playerShown = () => (wide.matches ? !!player.current() : ui.sheet === 'player');
 
-function renderSheet() {
-  const sheet = els.sheet;
-  if (!ui.sheet) {
-    if (sheetKind !== null || !sheet.hidden) {
-      sheet.hidden = true;
-      sheet.innerHTML = '';
-      sheetKind = null;
-      playerEls = null;
-      settingsEls = null;
-      document.body.classList.remove('sheet-open');
-    }
-    return;
+function renderSheets() {
+  if (ui.sheet === 'player' && !player.current()) {
+    ui.sheet = null;
+    saveAddress({ ...history.state, sheet: null });
   }
-  if (sheet.hidden) {
-    sheet.hidden = false;
-    document.body.classList.add('sheet-open');
-  }
-  if (ui.sheet === 'player') renderPlayerSheet(sheet);
-  if (ui.sheet === 'settings') renderSettings(sheet);
+  if (playerShown()) renderPlayer(els.player);
+  else if (playerEls) { els.player.innerHTML = ''; playerEls = null; }
+  if (ui.sheet === 'settings') renderSettings(els.sheet);
+  else if (settingsEls) { els.sheet.innerHTML = ''; settingsEls = null; }
+  els.player.hidden = !playerEls;
+  els.sheet.hidden = !settingsEls;
+  document.body.classList.toggle('sheet-open', !!ui.sheet);
+  els.main.inert = els.bar.inert = !!ui.sheet;
 }
+wide.addEventListener('change', () => { if (wide.matches && ui.sheet === 'player') closeSheet(); render(); });
 
-function mountPlayerSheet(sheet) {
-  sheetKind = 'player';
+function mountPlayer(sheet) {
   ui.queueShown = 20;
-  settingsEls = null;
+  sheet.setAttribute('role', wide.matches ? 'region' : 'dialog');
   sheet.innerHTML = `<div class="sheet-body player-sheet">
     <div class="sheet-head"><button class="icon" data-action="closeSheet" aria-label="Close player">${icon.down}</button></div>
     <div class="song-side">
@@ -787,10 +784,9 @@ function upNextRow(u) {
     <button class="remove" data-action="dequeue" data-id="${u.id}" aria-label="Remove ${esc(u.title)} from the queue">${icon.close}<span>Remove</span></button></li>`;
 }
 
-function renderPlayerSheet(sheet) {
+function renderPlayer(sheet) {
   const t = player.current();
-  if (!t) { ui.sheet = null; renderSheet(); return; }
-  if (sheetKind !== 'player' || !playerEls) mountPlayerSheet(sheet);
+  if (!playerEls) mountPlayer(sheet);
 
   const p = playerEls, last = p.last;
   const s = player.state;
@@ -871,8 +867,6 @@ function renderPlayerSheet(sheet) {
 
 const tipButton = (about) => `<button class="icon tip-button" aria-label="About ${about}">${icon.info}</button>`;
 function mountSettings(sheet) {
-  sheetKind = 'settings';
-  playerEls = null;
   sheet.innerHTML = `<div class="sheet-body settings">
     <div class="sheet-head"><h2>Settings</h2><button class="icon" data-action="closeSheet" aria-label="Close settings">${icon.close}</button></div>
     ${drive.configured ? `<section><h3>Google account${tipButton('signing in')}</h3>
@@ -915,7 +909,7 @@ function folderEdited() {
 }
 
 function renderSettings(sheet) {
-  if (sheetKind !== 'settings' || !settingsEls) mountSettings(sheet);
+  if (!settingsEls) mountSettings(sheet);
   const s = settingsEls, last = s.last;
 
   if (drive.configured) {
@@ -1028,7 +1022,44 @@ function enqueue(id, next) {
   toast(!added ? `“${t.title}” is playing now` : next ? `“${t.title}” plays next` : `“${t.title}” added to the queue`);
 }
 
-// A singer's songs are a step in the browser's history, so the phone's back gesture leaves them.
+// ---------- Going back ----------
+// A singer's songs, the player, Settings and search are each a step in the browser's history, so
+// the phone's back gesture leaves them. What a step holds: `page` tells the lists apart, `back` is
+// how many steps lead to the list a singer was opened from, `top` is the place in the list, and
+// `sheet` and `searching` say what's open over it.
+let page = history.state?.page || 0;
+const sheetIn = (state) => (state?.sheet === 'player' && wide.matches ? null : state?.sheet || null);
+let leaving = null; // going back takes a moment; what's opened meanwhile takes its step afterwards
+function leave() { leaving = () => {}; history.back(); }
+function step(open) {
+  if (leaving) { leaving = () => step(open); return true; }
+  saveAddress({ ...history.state, top: scrollY });
+  const at = history.state;
+  history.pushState({ ...at, ...open, back: at.back ? at.back + 1 : 0 }, '');
+  return true;
+}
+let opener = null; // gets the focus back
+function openSheet(name) {
+  if (ui.sheet) return;
+  opener = document.activeElement;
+  step({ sheet: name });
+  ui.sheet = name;
+  renderSheets();
+  (name === 'player' ? els.player : els.sheet).focus({ preventScroll: true });
+}
+function closeSheet() {
+  if (!ui.sheet) return;
+  ui.sheet = null;
+  renderSheets();
+  opener?.focus({ preventScroll: true });
+  if (history.state?.sheet) leave();
+}
+function endSearch() {
+  els.search.value = '';
+  ui.searching = false;
+  searchFor('');
+  clearTimeout(addressTimer);
+}
 function showView(view, top = 0) {
   Object.assign(ui, view);
   els.search.value = ui.search;
@@ -1040,8 +1071,23 @@ function showView(view, top = 0) {
 }
 window.addEventListener('popstate', () => {
   clearTimeout(addressTimer);
+  const then = leaving;
+  leaving = null;
+  if (then?.()) return;
   els.menu.close();
-  showView(readAddress(), history.state?.top);
+  hideTip();
+  const at = history.state, searching = !!at?.searching;
+  if (page === (at?.page || 0)) { // the same list, with something opened or closed over it
+    ui.sheet = sheetIn(at);
+    if (ui.searching && !searching) endSearch();
+    else if (searching && !ui.searching) { ui.search = els.search.value = readAddress().search; ui.searching = true; }
+    render();
+    saveAddress();
+    return;
+  }
+  page = at?.page || 0;
+  showView({ ...readAddress(), sheet: sheetIn(at) }, at?.top);
+  if (searching && !ui.searching) { ui.searching = true; renderHead(); }
 });
 
 // ---------- Actions ----------
@@ -1052,20 +1098,23 @@ const actions = {
   playNext(el) { enqueue(el.dataset.id, true); },
   addToQueue(el) { enqueue(el.dataset.id, false); },
   dequeue(el) { player.dequeue(el.dataset.id); },
-  queue() { ui.queueOpen = !ui.queueOpen; renderSheet(); },
-  moreQueue() { ui.queueShown += 50; renderSheet(); },
+  queue() { ui.queueOpen = !ui.queueOpen; renderSheets(); },
+  moreQueue() { ui.queueShown += 50; renderSheets(); },
   singer(el) {
     const name = el.dataset.singer;
     els.menu.close();
-    if (ui.sheet) { ui.sheet = null; renderSheet(); }
-    if (ui.singer && lib.sameSinger(ui.singer, name)) return;
-    const from = ui.singer;
-    if (!from) saveAddress({ ...history.state, top: scrollY }); // the place in the list to come back to
+    if (ui.singer && lib.sameSinger(ui.singer, name)) { closeSheet(); return; }
+    const at = history.state;
+    const next = { page: (at?.page || 0) + 1, back: at?.sheet ? at.back || 1 : (at?.back || 0) + 1 };
+    if (!at?.sheet) saveAddress({ ...at, top: scrollY }); // the place in the list to come back to
+    ui.sheet = null;
     showView({ singer: name, search: '', filter: 'all' });
-    if (from) saveAddress(); else history.pushState({ inside: true }, '', address());
+    if (at?.sheet) saveAddress(next); // instead of the player, so going back doesn't open it again
+    else history.pushState(next, '', address());
+    page = next.page;
   },
   closeSinger() {
-    if (history.state?.inside) { history.back(); return; }
+    if (history.state?.back) { history.go(-history.state.back); return; }
     showView({ singer: null, search: '', filter: 'all' }); // opened from a link: there's no list to go back to
     saveAddress();
   },
@@ -1096,8 +1145,8 @@ const actions = {
   openFilters() { openFilters(); },
   filter(el) { choose(el); ui.filter = el.dataset.key; renderView(); saveAddress(); },
   sort(el) { choose(el); ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView(); saveAddress(); },
-  openSearch() { ui.searching = true; renderHead(); els.search.focus(); }, // inside the tap, so the keyboard opens
-  closeSearch() { els.search.value = ''; ui.searching = false; searchFor(''); els.searchBtn.focus(); },
+  openSearch() { step({ searching: true }); ui.searching = true; renderHead(); els.search.focus(); }, // inside the tap, so the keyboard opens
+  closeSearch() { endSearch(); els.searchBtn.focus(); if (history.state?.searching) leave(); else saveAddress(); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
   shuffleAll() {
     const ids = visible().list.map((t) => t.id);
@@ -1110,9 +1159,9 @@ const actions = {
   shuffle() { player.setShuffle(!player.state.shuffle); },
   repeat() { player.cycleRepeat(); },
   jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
-  openPlayer() { ui.sheet = 'player'; ui.queueOpen = false; renderSheet(); renderTime(); },
-  openSettings() { ui.sheet = 'settings'; renderSheet(); },
-  closeSheet() { ui.sheet = null; renderSheet(); },
+  openPlayer() { ui.queueOpen = false; openSheet('player'); renderTime(); },
+  openSettings() { openSheet('settings'); },
+  closeSheet() { closeSheet(); },
   signIn() { fail(null); withDrive(null, () => render(), 'account'); },
   signOut() { drive.signOut(); log('Signed out'); render(); },
   dismiss() { fail(null); renderBanners(); },
@@ -1175,15 +1224,16 @@ async function downloadAll(key) {
   render();
 }
 
-swipePlayer(els.sheet, {
-  active: () => ui.sheet === 'player',
+swipePlayer(els.player, {
+  active: playerShown,
+  closable: () => ui.sheet === 'player',
   next: () => withDrive(player.peek(1), () => player.next('swipe')),
   previous: () => withDrive(player.peek(-1), () => player.previous('swipe', { skip: true })),
-  close: () => { if (ui.sheet === 'player') actions.closeSheet(); },
+  close: () => { if (ui.sheet === 'player') closeSheet(); },
 });
-reorder(els.sheet, {
+reorder(els.player, {
   start: () => { ui.sorting = true; },
-  end: () => { ui.sorting = false; renderSheet(); },
+  end: () => { ui.sorting = false; renderSheets(); },
   move: (id, anchor) => player.moveAfter(id, anchor),
 });
 pullDown(els.main, {
@@ -1217,7 +1267,7 @@ document.addEventListener('submit', (event) => {
       ui.folder = await drive.findFolder(text);
       store.set('folder', ui.folder);
       log(`Chose the folder “${ui.folder.name}”`);
-      ui.sheet = null;
+      closeSheet();
       ui.refreshedAt = 0;
       await refresh();
     } catch (error) {
@@ -1235,6 +1285,7 @@ function searchFor(text) {
 }
 els.search.value = ui.search;
 ui.searching = !!ui.search;
+ui.sheet = sheetIn(history.state); // after a reload
 els.search.addEventListener('input', (e) => searchFor(e.target.value));
 els.search.addEventListener('keydown', (e) => { if (e.key === 'Escape') actions.closeSearch(); });
 els.playAll.innerHTML = `${icon.play}<span>Play</span>`;
@@ -1249,8 +1300,8 @@ document.querySelector('.search-icon').innerHTML = icon.search;
 document.addEventListener('keydown', (e) => {
   if (els.menu.open) return; // it closes itself
   if (e.key === 'Escape' && tipFor) { hideTip(); return; }
-  if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; renderSheet(); }
-  if (e.key === ' ' && e.target === document.body) { e.preventDefault(); actions.toggle(); }
+  if (e.key === 'Escape' && ui.sheet) closeSheet();
+  if (e.key === ' ' && [document.body, els.player, els.sheet].includes(e.target)) { e.preventDefault(); actions.toggle(); }
 });
 
 // ---------- Life cycle ----------
@@ -1305,8 +1356,8 @@ document.addEventListener('visibilitychange', () => {
   sync.push();
   render();
 });
-window.addEventListener('online', () => { renderBanners(); if (ui.sheet === 'settings') renderSheet(); });
-window.addEventListener('offline', () => { renderBanners(); if (ui.sheet === 'settings') renderSheet(); });
+window.addEventListener('online', renderBanners);
+window.addEventListener('offline', renderBanners);
 setInterval(() => {
   const now = drive.authed();
   if (wasAuthed && !now) log('Google sign-in ran out');
