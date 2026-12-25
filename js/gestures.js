@@ -1,29 +1,29 @@
 // Gestures: pulling the song list down to reload it, swiping the full player to change song or
 // close it, and dragging songs around in the queue. Knows the elements involved, not what the actions do.
-const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+import { play, reflow } from './motion.js';
 
 // Swipe the song left for the next one and right for the previous one, or pull the player down to
 // close it. The first few pixels decide between a swipe and ordinary scrolling, because iOS only
 // lets a page take a touch over before it starts to scroll.
 export function swipePlayer(sheet, { active, closable, next, previous, close }) {
   let s = null;
-  let closing = false;
   const card = () => sheet.querySelector('.now');
 
-  function settle(el, from) {
-    el.style.transform = '';
-    el.style.opacity = '';
-    if (!calm()) el.animate([from, { transform: 'none', opacity: 1 }], { duration: 200, easing: 'ease-out' });
+  // Lets go of it: it goes back to its place.
+  function settle(el) {
+    const { transform, opacity } = el.style;
+    if (!transform) return;
+    el.style.transform = el.style.opacity = '';
+    play(el, [{ transform, opacity: opacity || 1 }, { transform: 'none', opacity: 1 }]);
   }
   function cancel() {
-    if (s?.axis === 'x') settle(card(), { transform: `translateX(${s.dx}px)`, opacity: card().style.opacity });
-    if (s?.axis === 'y') settle(sheet, { transform: `translateY(${s.dy}px)` });
+    if (s?.axis) settle(s.axis === 'x' ? card() : sheet);
     s = null;
   }
 
   sheet.addEventListener('touchstart', (e) => {
     if (s) { cancel(); return; }
-    if (closing || !active() || e.touches.length !== 1 || e.target.closest('input, .grip')) return;
+    if (!active() || e.touches.length !== 1 || e.target.closest('input, .grip')) return;
     const { clientX: x, clientY: y } = e.touches[0];
     const atEdge = x < 20 || x > innerWidth - 20; // the browser's own back and forward swipes
     s = { x, y, dx: 0, dy: 0, axis: null, top: closable() && sheet.scrollTop <= 0 && !(e.target.closest('.queue')?.scrollTop > 0), side: !atEdge && !!e.target.closest('.now'), trail: [] };
@@ -71,18 +71,12 @@ export function swipePlayer(sheet, { active, closable, next, previous, close }) 
       if ((!far && !flick) || back) { cancel(); return; }
       s = null;
       (dx < 0 ? next : previous)(); // inside the touch, so iOS lets it play or open Google's window
-      settle(card(), { transform: `translateX(${dx < 0 ? 60 : -60}%)`, opacity: 0 });
+      if (card()) settle(card()); // still held out: there was no other song, or it needs signing in first
       return;
     }
     if (!((dy > 130 && speed > -0.2) || (dy > 30 && speed > 0.5))) { cancel(); return; }
     s = null;
-    const done = () => { closing = false; sheet.style.transform = ''; close(); };
-    if (calm()) { done(); return; }
-    closing = true;
-    sheet.style.transform = 'translateY(100%)';
-    const leave = sheet.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(100%)' }], { duration: 180, easing: 'ease-in' });
-    leave.onfinish = done;
-    leave.oncancel = done;
+    close(); // it leaves from where the finger let go
   }
 }
 
@@ -96,7 +90,7 @@ export function pullDown(page, { active, pulled }) {
     const { clientX: x, clientY: y } = e.touches[0];
     const at = e.target, stop = new AbortController(), { signal } = stop;
     let by = null;
-    const over = () => { stop.abort(); page.style.transform = ''; page.classList.remove('pulling'); };
+    const over = () => { stop.abort(); page.style.transform = ''; page.classList.remove('pulling'); page.style.removeProperty('--pulled'); };
     at.addEventListener('touchmove', (m) => {
       const dx = m.touches[0].clientX - x, dy = m.touches[0].clientY - y;
       if (by === null) {
@@ -107,6 +101,7 @@ export function pullDown(page, { active, pulled }) {
       m.preventDefault();
       by = Math.min(90, Math.max(0, dy / 2));
       page.style.transform = `translateY(${by}px)`;
+      page.style.setProperty('--pulled', Math.min(1, by / enough)); // the spinner grows until letting go reloads
     }, { passive: false, signal });
     at.addEventListener('touchend', () => { const far = by >= enough; over(); if (far) pulled(); }, { signal });
     at.addEventListener('touchcancel', over, { signal });
@@ -143,12 +138,15 @@ export function reorder(sheet, { start, end, move }) {
     const { rows, li, list, from, to, frame } = d;
     d = null;
     cancelAnimationFrame(frame);
-    li.classList.remove('dragging');
-    list.classList.remove('sorting');
-    for (const row of rows) row.style.transform = '';
     const others = rows.filter((row) => row !== li);
-    if (commit && to !== from && list.isConnected) move(li.dataset.id, others[to - 1]?.dataset.id || null);
-    end();
+    const rest = () => {
+      li.classList.remove('dragging');
+      list.classList.remove('sorting');
+      for (const row of rows) row.style.transform = '';
+    };
+    // The rows go to their places from where the drag left them, so a new order draws before they're let go.
+    if (commit && to !== from && list.isConnected) { move(li.dataset.id, others[to - 1]?.dataset.id || null); end(); rest(); }
+    else { reflow(list, rest); end(); }
   }
 
   sheet.addEventListener('pointerdown', (e) => {
