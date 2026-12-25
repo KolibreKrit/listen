@@ -8,7 +8,7 @@ const FILES = [
   'index.html', 'style.css', 'config.js', 'manifest.webmanifest',
   'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-192.png',
   'js/app.js', 'js/store.js', 'js/drive.js', 'js/demo.js', 'js/sync.js',
-  'js/player.js', 'js/queue.js', 'js/gestures.js', 'js/log.js', 'js/offline.js', 'js/icons.js', 'js/version.js', 'js/library.js',
+  'js/player.js', 'js/queue.js', 'js/gestures.js', 'js/motion.js', 'js/log.js', 'js/offline.js', 'js/icons.js', 'js/version.js', 'js/library.js',
 ];
 
 const versionOf = (name) => {

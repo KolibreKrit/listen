@@ -9,6 +9,7 @@ import { createLog } from './log.js';
 import { offline } from './offline.js';
 import { icon } from './icons.js';
 import { swipePlayer, reorder, pullDown } from './gestures.js';
+import * as motion from './motion.js';
 import { VERSION } from './version.js';
 import * as lib from './library.js';
 
@@ -394,15 +395,31 @@ function visible() {
 }
 
 // ---------- Rendering ----------
+let nowId = null;    // the song that's on, as last shown
+let toward = null;   // which way the listener is going through the queue: 1 or -1
+let turned = 0;      // which way the last change of song went, 0 if it's from somewhere else
 function render() {
   const view = visible();
+  const id = player.current()?.id || null;
+  if (id !== nowId) {
+    // The next song also starts by itself or from the lock screen. Then the old one's place tells.
+    turned = toward ?? (!nowId ? 0 : player.peek(-1)?.id === nowId ? 1 : player.peek(1)?.id === nowId ? -1 : 0);
+    nowId = id;
+  }
+  const waiting = !els.loading.hidden;
   renderBanners();
   renderStart();
   renderHead(view);
   renderList(view);
+  if (waiting && els.loading.hidden) motion.enter(els.tracks);
   renderBar();
   renderSheets();
   renderTime();
+}
+// Songs change through this, so the picture moves the way the listener goes.
+function go(way, change) {
+  toward = way;
+  try { change(); } finally { toward = null; }
 }
 
 let lastEmptyDisabled = null, lastHeadSig = null;
@@ -422,8 +439,12 @@ function renderHead(view = visible()) {
   const sig = [name, bare, playlist, ui.searching, tracksGen, picGen].join('\0');
   if (sig === lastHeadSig) return;
   lastHeadSig = sig;
+  const wasSearching = els.head.hidden;
   els.head.hidden = ui.searching && !bare;
   els.searchHead.hidden = !els.head.hidden;
+  if (els.head.hidden && !wasSearching) {
+    motion.play(els.search.parentElement, [{ clipPath: 'inset(-4px -4px -4px 70% round 14px)', opacity: 0 }, { clipPath: 'inset(-4px round 14px)', opacity: 1 }]); // grows from its button
+  } else if (wasSearching && !els.head.hidden) motion.appear(els.head, 0, 0);
   els.singerBack.hidden = els.singerArt.hidden = !name;
   els.settingsBtn.hidden = !!name;
   els.searchBtn.hidden = els.filterBtn.hidden = bare;
@@ -449,7 +470,7 @@ function renderDownload(list) {
   els.download.disabled = !list.length;
   els.download.dataset.state = state;
   if (state !== 'busy' || was !== 'busy') {
-    els.download.innerHTML = { none: icon.download, done: icon.downloaded, busy: icon.downloading }[state];
+    motion.swapIcon(els.download, { none: icon.download, done: icon.downloaded, busy: icon.downloading }[state]);
     els.download.setAttribute('aria-label', { none: 'Download these songs', done: 'Remove downloads', busy: 'Stop downloading' }[state]);
   }
   if (state === 'busy') els.download.querySelector('circle + circle').style.strokeDashoffset = 100 - share * 100;
@@ -470,7 +491,9 @@ function renderBanners() {
   const html = out.join('');
   if (html === lastBannersHtml) return;
   lastBannersHtml = html;
-  els.banners.innerHTML = html;
+  const before = new Set([...els.banners.children].map((el) => el.textContent));
+  motion.slide([els.start, els.controls, els.loading, els.tracks, els.empty], () => { els.banners.innerHTML = html; });
+  for (const el of els.banners.children) if (!before.has(el.textContent)) motion.appear(el, 0, -8);
 }
 
 // ---------- Before there are songs ----------
@@ -561,7 +584,7 @@ function patchRowPlayState(row, current, playing, loading) {
     else row.li.removeAttribute('data-current');
   }
   const lead = leadHtml(current, playing, loading);
-  if (lead !== leadHtml(row.current, row.playing, row.loading)) row.leadEl.innerHTML = lead;
+  if (lead !== leadHtml(row.current, row.playing, row.loading)) motion.swapIcon(row.leadEl, lead);
   const wasPlaying = row.current && row.playing;
   const isPlaying = current && playing;
   if (wasPlaying !== isPlaying) row.mainBtn.setAttribute('aria-label', rowLabel(row.t, isPlaying, row.fav));
@@ -574,6 +597,7 @@ function patchRowFav(row, fav) {
   if (row.fav === fav) return;
   row.fav = fav;
   row.favEl.hidden = !fav;
+  if (fav) motion.pop(row.favEl.firstElementChild);
   row.mainBtn.setAttribute('aria-label', rowLabel(row.t, row.current && row.playing, fav));
 }
 
@@ -599,8 +623,15 @@ function sameIds(list) {
 }
 
 let lastEmptyHidden = null, lastEmptyText = '';
-function renderList(view = visible()) {
-  const { chosen, list } = view;
+let lastSearch = ui.search;
+// Rows slide when songs come, go or move, except while typing a search, where results should just be there.
+function renderList(view = visible(), { plain = false } = {}) {
+  const typing = !!ui.search && ui.search !== lastSearch;
+  lastSearch = ui.search;
+  const same = sameIds(view.list) && view.chosen.key === lastShownKey;
+  if (same || plain || typing) drawList(view); else motion.reflow(els.tracks, () => drawList(view));
+}
+function drawList({ chosen, list }) {
   renderShown(chosen);
 
   const heard = sync.heard();
@@ -708,8 +739,11 @@ function renderBar() {
   const t = player.current();
   const shown = !!t;
   if (shown !== lastBar.shown) {
-    els.bar.hidden = !shown;
-    document.body.classList.toggle('with-bar', shown);
+    motion.slide([els.main], () => { // on a wide screen, the player takes some of its room
+      els.bar.hidden = !shown;
+      document.body.classList.toggle('with-bar', shown);
+    });
+    if (shown) motion.play(els.bar, [{ transform: 'translateY(calc(100% + 30px))' }, { transform: 'none' }], { duration: 420 });
     lastBar.shown = shown;
   }
   if (!t) return;
@@ -721,8 +755,12 @@ function renderBar() {
   if (isProblem !== lastBar.problem) { els.barMeta.classList.toggle('problem', isProblem); lastBar.problem = isProblem; }
   const artKey = `${t.id}:${picGen}`;
   if (artKey !== lastBar.artKey) { els.barArt.innerHTML = art(t); lastBar.artKey = artKey; }
+  if (t.id !== lastBar.id) {
+    if (lastBar.id) for (const el of [els.barArt.firstElementChild, els.barTitle, els.barMeta]) motion.appear(el, turned * 14);
+    lastBar.id = t.id;
+  }
   if (player.state.playing !== lastBar.playing) {
-    els.barToggle.innerHTML = player.state.playing ? icon.pause : icon.play;
+    motion.swapIcon(els.barToggle, player.state.playing ? icon.pause : icon.play);
     els.barToggle.setAttribute('aria-label', player.state.playing ? 'Pause' : 'Play');
     lastBar.playing = player.state.playing;
   }
@@ -763,18 +801,18 @@ function renderSheets() {
     saveAddress({ ...history.state, sheet: null });
   }
   if (playerShown()) renderPlayer(els.player);
-  else if (playerEls) { els.player.innerHTML = ''; playerEls = null; }
-  if (settingsEls && ui.sheet !== 'settings') { els.sheet.innerHTML = ''; settingsEls = null; }
-  if (foldersEls && ui.sheet !== 'folders') { els.sheet.innerHTML = ''; const { ticked } = foldersEls; foldersEls = null; queueMicrotask(() => useFolders(ticked)); }
+  else playerEls = null; // `present` removes what it showed, here and below
+  if (settingsEls && ui.sheet !== 'settings') settingsEls = null;
+  if (foldersEls && ui.sheet !== 'folders') { const { ticked } = foldersEls; foldersEls = null; queueMicrotask(() => useFolders(ticked)); }
   if (ui.sheet === 'settings') renderSettings(els.sheet);
   if (ui.sheet === 'folders') renderFolders(els.sheet);
-  els.player.hidden = !playerEls;
-  els.sheet.hidden = !settingsEls && !foldersEls;
+  motion.present(els.player, !!playerEls, wide.matches ? { side: true } : { dock: { bar: els.bar, small: els.barArt.firstElementChild, large: els.player.querySelector('.now .art') } });
+  motion.present(els.sheet, !!(settingsEls || foldersEls));
   els.sheet.setAttribute('aria-modal', String(!(wide.matches && playerEls))); // beside it, the player stays usable
   document.body.classList.toggle('sheet-open', !!ui.sheet);
   els.main.inert = els.bar.inert = !!ui.sheet;
 }
-wide.addEventListener('change', () => { if (wide.matches && ui.sheet === 'player') closeSheet(); render(); });
+wide.addEventListener('change', () => motion.still(true, () => { if (wide.matches && ui.sheet === 'player') closeSheet(); render(); }));
 
 function mountPlayer(sheet) {
   ui.queueShown = 20;
@@ -805,6 +843,7 @@ function mountPlayer(sheet) {
   </div>`;
   playerEls = {
     body: sheet.firstElementChild,
+    now: sheet.querySelector('.now'),
     art: sheet.querySelector('.now .art'),
     title: sheet.querySelector('.now h2'),
     artist: sheet.querySelector('.now-artist'),
@@ -860,13 +899,19 @@ function renderPlayer(sheet) {
   const s = player.state;
   const heard = sync.heard().get(t.name);
   const fav = !!heard?.favorite;
+  const settle = last.trackId && last.trackId !== t.id ? motion.turnCard(p.now, turned) : null;
 
   const artKey = `${t.id}:${picGen}`;
   if (last.artKey !== artKey) { p.art.innerHTML = artItems(t); last.artKey = artKey; }
 
   if (last.queueOpen !== ui.queueOpen) {
+    const open = () => p.body.classList.toggle('show-queue', ui.queueOpen);
+    if (last.queueOpen === undefined) open();
+    else {
+      motion.reshape([p.art, p.title, p.artist, p.status, p.favBtn], open);
+      if (ui.queueOpen) motion.appear(p.queue, 0, 24, { delay: 130, fill: 'backwards' }); // once the picture is out of its way
+    }
     last.queueOpen = ui.queueOpen;
-    p.body.classList.toggle('show-queue', ui.queueOpen);
     p.queueBtn.setAttribute('aria-pressed', String(ui.queueOpen));
     p.queue.scrollTop = 0;
   }
@@ -888,6 +933,7 @@ function renderPlayer(sheet) {
     p.favBtn.setAttribute('aria-pressed', String(fav));
     p.favBtn.setAttribute('aria-label', fav ? 'Remove from favorites' : 'Add to favorites');
     p.favBtn.innerHTML = fav ? icon.starFilled : icon.star;
+    if (fav && last.favId === t.id) motion.pop(p.favBtn.firstElementChild);
     last.favId = t.id;
     last.fav = fav;
   }
@@ -909,27 +955,30 @@ function renderPlayer(sheet) {
   const toggleState = s.loading ? 'loading' : s.playing ? 'playing' : 'paused';
   if (last.toggleState !== toggleState) {
     p.toggleBtn.setAttribute('aria-label', s.playing ? 'Pause' : 'Play');
-    p.toggleBtn.innerHTML = s.loading ? '<span class="spinner"></span>' : s.playing ? icon.pause : icon.play;
+    motion.swapIcon(p.toggleBtn, s.loading ? '<span class="spinner"></span>' : s.playing ? icon.pause : icon.play);
     last.toggleState = toggleState;
   }
 
   if (last.repeat !== s.repeat) {
     p.repeatBtn.setAttribute('aria-pressed', String(s.repeat !== 'off'));
     p.repeatBtn.setAttribute('aria-label', { off: 'Repeat off', all: 'Repeat all', one: 'Repeat this song' }[s.repeat]);
-    p.repeatBtn.innerHTML = s.repeat === 'one' ? icon.repeatOne : icon.repeat;
+    motion.swapIcon(p.repeatBtn, s.repeat === 'one' ? icon.repeatOne : icon.repeat);
     last.repeat = s.repeat;
   }
 
   last.trackId = t.id;
+  settle?.();
   if (ui.sorting) return; // the list under the finger stays as it is until the drop
   const upNext = player.upNext(ui.queueShown);
   const more = player.upNextCount() > upNext.length;
   const upNextKey = `${picGen}|${more}|${upNext.map((u) => u.id).join(',')}`;
   if (last.upNextKey !== upNextKey) {
     last.upNextKey = upNextKey;
-    p.queueEmpty.hidden = !!upNext.length;
-    p.queueList.innerHTML = upNext.map(upNextRow).join('');
-    p.queueMore.hidden = !more;
+    motion.reflow(p.queueList, () => {
+      p.queueEmpty.hidden = !!upNext.length;
+      p.queueList.innerHTML = upNext.map(upNextRow).join('');
+      p.queueMore.hidden = !more;
+    });
   }
 }
 
@@ -1228,22 +1277,30 @@ function closeSheet() {
   opener?.focus({ preventScroll: true });
   if (history.state?.sheet) leave();
 }
+// A singer's songs come in from the right, and going back brings the list in from the left.
+function enterList(way = 0) {
+  motion.appear(els.head, way * 24);
+  motion.enter(els.tracks, way * 24, way ? 0 : 12);
+}
 function endSearch() {
   els.search.value = '';
   ui.searching = false;
   searchFor('');
   clearTimeout(addressTimer);
 }
-function showView(view, top = 0) {
+function showView(view, top = 0, way = 1) {
   Object.assign(ui, view);
   els.search.value = ui.search;
   ui.searching = !!ui.search;
   showPlaylist();
   render();
   scrollTo(0, top);
+  enterList(way);
   requestAnimationFrame(() => scrollTo(0, top)); // after the browser restores its own idea of the place
 }
-window.addEventListener('popstate', () => {
+// Where the browser's own swipe back has already slid the page over, it stays in place.
+window.addEventListener('popstate', (event) => motion.still(event.hasUAVisualTransition, wentBack));
+function wentBack() {
   clearTimeout(addressTimer);
   const then = leaving;
   leaving = null;
@@ -1259,10 +1316,11 @@ window.addEventListener('popstate', () => {
     saveAddress();
     return;
   }
+  const way = (at?.page || 0) > page ? 1 : -1;
   page = at?.page || 0;
-  showView({ ...readAddress(), sheet: sheetIn(at) }, at?.top);
+  showView({ ...readAddress(), sheet: sheetIn(at) }, at?.top, way);
   if (searching && !ui.searching) { ui.searching = true; renderHead(); }
-});
+}
 
 // ---------- Actions ----------
 const byId = (id) => trackById.get(id);
@@ -1289,7 +1347,7 @@ const actions = {
   },
   closeSinger() {
     if (history.state?.back) { history.go(-history.state.back); return; }
-    showView({ singer: null, search: '', filter: 'all' }); // opened from a link: there's no list to go back to
+    showView({ singer: null, search: '', filter: 'all' }, 0, -1); // opened from a link: there's no list to go back to
     saveAddress();
   },
   openPlaylists() { openPlaylists(); },
@@ -1302,6 +1360,7 @@ const actions = {
     showPlaylist();
     render();
     scrollTo(0, 0);
+    enterList();
     saveAddress();
   },
   play(el) {
@@ -1318,7 +1377,7 @@ const actions = {
   },
   openFilters() { openFilters(); },
   filter(el) { choose(el); ui.filter = el.dataset.key; renderView(); saveAddress(); },
-  sort(el) { choose(el); ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView(); saveAddress(); },
+  sort(el) { choose(el); ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView({ plain: true }); motion.enter(els.tracks); saveAddress(); },
   openSearch() { step({ searching: true }); ui.searching = true; renderHead(); els.search.focus(); }, // inside the tap, so the keyboard opens
   closeSearch() { endSearch(); els.searchBtn.focus(); if (history.state?.searching) leave(); else saveAddress(); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
@@ -1328,11 +1387,11 @@ const actions = {
     withDrive(byId(first), () => player.playList(ids, first, { shuffle: true }));
   },
   toggle() { if (player.state.playing) player.toggle(false); else withDrive(player.current(), () => player.toggle(true)); },
-  next() { withDrive(player.peek(1), () => player.next()); },
-  previous() { if (player.audio.currentTime > 3) player.previous(); else withDrive(player.peek(-1), () => player.previous()); },
+  next() { withDrive(player.peek(1), () => go(1, () => player.next())); },
+  previous() { if (player.audio.currentTime > 3) player.previous(); else withDrive(player.peek(-1), () => go(-1, () => player.previous())); },
   shuffle() { player.setShuffle(!player.state.shuffle); },
   repeat() { player.cycleRepeat(); },
-  jump(el) { const t = byId(el.dataset.id); withDrive(t, () => player.jump(el.dataset.id)); },
+  jump(el) { const t = byId(el.dataset.id); withDrive(t, () => go(1, () => player.jump(el.dataset.id))); },
   openPlayer() { ui.queueOpen = false; openSheet('player'); renderTime(); },
   openSettings() { openSheet('settings'); },
   openFolders() { els.menu.close(); withDrive(null, () => openSheet('folders')); },
@@ -1538,8 +1597,8 @@ async function deleteRemoved() {
 swipePlayer(els.player, {
   active: playerShown,
   closable: () => ui.sheet === 'player',
-  next: () => withDrive(player.peek(1), () => player.next('swipe')),
-  previous: () => withDrive(player.peek(-1), () => player.previous('swipe', { skip: true })),
+  next: () => withDrive(player.peek(1), () => go(1, () => player.next('swipe'))),
+  previous: () => withDrive(player.peek(-1), () => go(-1, () => player.previous('swipe', { skip: true }))),
   close: () => { if (ui.sheet === 'player') closeSheet(); },
 });
 reorder(els.player, {
@@ -1551,6 +1610,7 @@ pullDown(els.main, {
   active: () => !ui.sheet && !els.menu.open && !ui.refreshing && !!tracks.length,
   pulled: () => withDrive(null, () => { ui.pulled = true; refresh(); }),
 });
+motion.slideMenu(els.menu, () => wide.matches);
 els.menu.addEventListener('click', (event) => { if (event.target === els.menu) els.menu.close(); }); // a tap outside it
 
 document.addEventListener('click', (event) => {
@@ -1566,7 +1626,7 @@ document.addEventListener('change', (event) => {
   const el = event.target.closest('input[data-action]');
   if (el) actions[el.dataset.action]?.(el);
 });
-function renderView() { const v = visible(); renderHead(v); renderList(v); }
+function renderView(how) { const v = visible(); renderHead(v); renderList(v, how); }
 function searchFor(text) {
   ui.search = text;
   renderView();
@@ -1670,5 +1730,6 @@ findKept().then(() => {
   if (cur && ui.offline.has(cur.id)) player.warm(cur);
 });
 render();
+motion.begin(); // from here on, changes show as movement
 if (drive.authed()) refresh();
 checkVersion();

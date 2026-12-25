@@ -16,6 +16,7 @@
   --page: 720px;
   --bar-h: 68px;
   --safe-b: env(safe-area-inset-bottom, 0px);
+  --ease: cubic-bezier(0.32, 0.72, 0, 1); /* as in motion.js */
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -62,9 +63,10 @@ button, a.button {
   border: 0; border-radius: 999px;
   background: var(--faint); color: var(--text);
   font-weight: 600; cursor: pointer; text-decoration: none;
-  transition: transform 0.08s ease, background 0.15s ease, opacity 0.15s;
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease, opacity 0.15s;
 }
 button:active:not(:disabled) { transform: scale(0.97); }
+button.icon:active:not(:disabled) { transform: scale(0.88); }
 button:disabled { opacity: 0.45; cursor: default; }
 button.primary, a.button.primary { background: var(--accent); color: var(--accent-text); }
 button.small { min-height: 34px; padding: 0 14px; font-size: 14px; }
@@ -98,10 +100,10 @@ h1 button span { min-width: 0; }
 
 /* Pulling the list down uncovers a spinner. */
 html { overscroll-behavior-y: none; }
-main { position: relative; transition: transform 0.2s ease-out; }
+main { position: relative; transition: transform 0.35s var(--ease); }
 main.pulling { transition: none; }
 main.reloading { transform: translateY(48px); }
-.pull { position: absolute; left: 0; right: 0; top: -34px; display: flex; justify-content: center; visibility: hidden; }
+.pull { position: absolute; left: 0; right: 0; top: -34px; display: flex; justify-content: center; visibility: hidden; opacity: var(--pulled, 1); transform: scale(calc(0.4 + 0.6 * var(--pulled, 1))); }
 .pulling .pull, .reloading .pull { visibility: visible; }
 
 /* ---------- Banners ---------- */
@@ -150,7 +152,7 @@ input::placeholder { color: var(--muted); }
 
 /* ---------- Song list ---------- */
 .tracks, .up-next { list-style: none; margin: 0 -10px; padding: 0; } /* icons at both ends line up with the page's edges */
-.track { display: flex; align-items: center; border-radius: 12px; content-visibility: auto; contain-intrinsic-size: auto 60px; }
+.track { display: flex; align-items: center; border-radius: 12px; content-visibility: auto; contain-intrinsic-size: auto 60px; transition: background 0.2s ease; }
 .track[data-current] { background: var(--accent-soft); }
 .track-main {
   flex: 1; min-width: 0; justify-content: flex-start; gap: 12px;
@@ -163,6 +165,7 @@ input::placeholder { color: var(--muted); }
 .track[data-current] .lead { color: var(--accent); }
 .copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.track .title { transition: color 0.2s ease; }
 .track[data-current] .title { color: var(--accent); }
 .meta { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; }
 .artist { overflow: hidden; text-overflow: ellipsis; }
@@ -182,6 +185,7 @@ button.icon.star[aria-pressed="true"]:not(:disabled) { color: #e0a100; }
 .loading .copy { gap: 8px; }
 .loading i { height: 12px; width: 45%; border-radius: 6px; background: var(--faint); }
 .loading i + i { height: 10px; width: 25%; }
+.loading i, .loading .art { animation: wait 1.6s ease-in-out infinite; }
 
 /* ---------- Pictures ---------- */
 .art {
@@ -222,9 +226,8 @@ button.icon.star[aria-pressed="true"]:not(:disabled) { color: #e0a100; }
 .sheet {
   position: fixed; inset: 0; z-index: 20;
   background: var(--bg);
-  overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  overflow: hidden auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) var(--safe-b) env(safe-area-inset-left, 0px);
-  animation: rise 0.22s ease-out;
 }
 .sheet-body { max-width: var(--page); margin: 0 auto; padding: 8px 16px 40px; }
 .sheet-head { display: flex; align-items: center; min-height: 56px; margin: 0 -12px 8px; }
@@ -234,8 +237,9 @@ button.link { display: inline; min-height: 0; padding: 4px 0; border-radius: 4px
 /* The picture takes whatever height the controls leave. With the queue open it shrinks to a row, and
    the controls stay where they are. */
 .player-sheet { display: flex; flex-direction: column; height: 100%; padding-bottom: 12px; }
-.song-side { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
-.now { flex: 1; min-height: 0; display: grid; align-content: center; grid-template: minmax(120px, calc(min(100vw, var(--page)) - 32px)) auto / minmax(0, 1fr) auto; gap: 20px 8px; align-items: center; }
+.song-side { position: relative; flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.now { z-index: 1; flex: 1; min-height: 0; display: grid; align-content: center; grid-template: minmax(120px, calc(min(100vw, var(--page)) - 32px)) auto / minmax(0, 1fr) auto; gap: 20px 8px; align-items: center; }
+.now.old { position: absolute; pointer-events: none; } /* the song before, on its way out */
 .now-art { grid-column: 1 / -1; align-self: stretch; container-type: size; display: grid; place-items: center; }
 .now-art .art { width: min(100cqw, 100cqh); height: min(100cqw, 100cqh); border-radius: 18px; font-size: min(28cqw, 28cqh); }
 .now-art .art:has(> :nth-child(2)) { font-size: min(20cqw, 20cqh); }
@@ -270,11 +274,13 @@ input[type="range"]::-webkit-slider-runnable-track {
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin-top: -5.5px;
-  border-radius: 50%; background: var(--accent); border: 0;
+  border-radius: 50%; background: var(--accent); border: 0; transition: transform 0.2s var(--ease);
 }
+input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.4); }
 input[type="range"]::-moz-range-track { height: 5px; border-radius: 3px; background: var(--faint); }
 input[type="range"]::-moz-range-progress { height: 5px; border-radius: 3px; background: var(--accent); }
-input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--accent); border: 0; }
+input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--accent); border: 0; transition: transform 0.2s var(--ease); }
+input[type="range"]:active::-moz-range-thumb { transform: scale(1.4); }
 
 .controls { display: flex; justify-content: center; align-items: center; gap: 28px; padding: 4px 0; }
 .controls .icon:not(.primary) { color: var(--text); }
@@ -321,12 +327,16 @@ h3 { font-size: 18px; line-height: 1.3; }
 
 /* ---------- Song menu and messages ---------- */
 .menu {
+  position: fixed; inset: 0; z-index: 40;
   width: min(560px, 100%); max-width: none; max-height: 85%; margin: auto auto 0; padding: 14px 14px calc(14px + var(--safe-b));
   border: 0; border-radius: 22px 22px 0 0; background: var(--raised); color: var(--text); overflow-y: auto; overscroll-behavior: contain;
 }
-.menu[open] { display: grid; gap: 2px; animation: rise 0.18s ease-out; }
-.menu::backdrop { background: rgb(0 0 0 / 0.4); }
-@media (prefers-color-scheme: dark) { .menu { box-shadow: var(--shadow); } .menu::backdrop { background: rgb(0 0 0 / 0.6); } }
+.menu[open], .menu.leaving { display: grid; gap: 2px; }
+.menu.leaving:not([open]) { pointer-events: none; } /* closed, on its way out */
+.menu::backdrop { background: transparent; } /* it would go at once, so the dimming is an element that can fade */
+.scrim { position: fixed; inset: 0; z-index: 35; pointer-events: none; background: rgb(0 0 0 / 0.4); opacity: 0; transition: opacity 0.25s ease; }
+.menu[open] + .scrim { opacity: 1; }
+@media (prefers-color-scheme: dark) { .menu { box-shadow: var(--shadow); } .scrim { background: rgb(0 0 0 / 0.6); } }
 .menu-head { display: flex; align-items: center; gap: 12px; padding: 4px 8px 12px; min-width: 0; }
 .menu > button { justify-content: flex-start; gap: 14px; min-height: 52px; padding: 0 12px; border-radius: 12px; background: transparent; font-weight: 500; text-align: left; }
 .menu > button:active:not(:disabled) { transform: none; background: var(--faint); }
@@ -340,7 +350,7 @@ h3 { font-size: 18px; line-height: 1.3; }
   max-width: calc(100% - 32px); padding: 10px 16px; border-radius: 999px;
   background: var(--text); color: var(--bg); font-size: 15px; font-weight: 500;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  transform: translate(-50%, 12px); opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s;
+  transform: translate(-50%, 12px); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.35s var(--ease);
 }
 .toast.shown { opacity: 1; transform: translate(-50%, 0); }
 .toast button { min-height: 44px; margin: -10px -16px -10px 2px; padding: 0 16px; background: transparent; color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
@@ -350,6 +360,7 @@ h3 { font-size: 18px; line-height: 1.3; }
 .tip {
   position: fixed; z-index: 30; left: 0; top: 0; max-width: min(320px, calc(100% - 32px)); padding: 10px 14px;
   border-radius: 12px; background: var(--text); color: var(--bg); font-size: 14px; pointer-events: none;
+  animation: tip 0.16s ease-out;
 }
 
 /* ---------- Settings ---------- */
@@ -374,14 +385,15 @@ h3 { font-size: 18px; line-height: 1.3; }
 .folder > svg { color: var(--muted); }
 .folders .problem { margin: 8px 0 12px; }
 
-/* ---------- Motion ---------- */
+/* ---------- Motion (more in js/motion.js) ---------- */
 .spinner { flex: none; width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid var(--faint); border-top-color: var(--accent); animation: spin 0.8s linear infinite; }
 .lead .spinner { width: 14px; height: 14px; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes rise { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes tip { from { transform: translateY(4px); opacity: 0; } }
+@keyframes wait { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) {
-  .sheet, .menu[open], .spinner { animation: none; }
-  main { transition: none; }
+  .spinner, .tip, .loading i, .loading .art { animation: none; }
+  main, .scrim, .toast, button { transition: none; }
 }
 
 @media (min-width: 720px) {
@@ -396,7 +408,7 @@ h3 { font-size: 18px; line-height: 1.3; }
   .with-bar { min-height: 100dvh; padding-right: var(--player); }
   body.with-bar main { max-width: 960px; padding: 32px 40px; }
   .bar { display: none; }
-  #player { left: auto; width: var(--player); background: var(--surface); animation: none; }
+  #player { left: auto; width: var(--player); background: var(--surface); }
   #player .up-next li { background: var(--surface); }
   #player .sheet-head { display: none; }
   .player-sheet { max-width: none; padding: 32px 32px 20px; }
