@@ -1,6 +1,6 @@
 // Gestures: pulling the song list down to reload it, swiping the full player to change song or
 // close it, and dragging songs around in the queue. Knows the elements involved, not what the actions do.
-import { play, reflow } from './motion.js';
+import { hold, move, reflow } from './motion.js';
 
 // Swipe the song left for the next one and right for the previous one, or pull the player down to
 // close it. The first few pixels decide between a swipe and ordinary scrolling, because iOS only
@@ -11,11 +11,13 @@ export function swipePlayer(sheet, { active, closable, next, previous, close }) 
 
   // Lets go of it: it goes back to its place.
   function settle(el) {
-    const { transform, opacity } = el.style;
+    const { transform, opacity } = el?.style || {};
     if (!transform) return;
     el.style.transform = el.style.opacity = '';
-    play(el, [{ transform, opacity: opacity || 1 }, { transform: 'none', opacity: 1 }]);
+    move(el, [{ transform, opacity: opacity || 1 }, { transform: 'none', opacity: 1 }]);
   }
+  // The player can close or move beside the list while a finger is on it.
+  const gone = () => !active() || !card() || (s.axis === 'y' && !closable());
   function cancel() {
     if (s?.axis) settle(s.axis === 'x' ? card() : sheet);
     s = null;
@@ -39,6 +41,7 @@ export function swipePlayer(sheet, { active, closable, next, previous, close }) 
 
   function moved(e) {
     if (!s) return;
+    if (gone()) { cancel(); return; }
     const { clientX, clientY } = e.touches[0];
     const dx = clientX - s.x, dy = clientY - s.y;
     if (!s.axis) {
@@ -46,20 +49,22 @@ export function swipePlayer(sheet, { active, closable, next, previous, close }) 
       if (s.side && Math.abs(dx) > Math.abs(dy)) s.axis = 'x';
       else if (s.top && dy > Math.abs(dx)) s.axis = 'y';
       else { s = null; return; }
+      s.from = hold(s.axis === 'x' ? card() : sheet); // it may still have been on its way
     }
     e.preventDefault();
     s.dx = dx;
     s.dy = Math.max(0, dy);
     s.trail = [...s.trail.filter((p) => e.timeStamp - p.t < 100), { t: e.timeStamp, at: s.axis === 'x' ? dx : dy }];
     if (s.axis === 'x') {
-      card().style.transform = `translateX(${dx}px)`;
-      card().style.opacity = String(1 - Math.min(0.7, Math.abs(dx) / innerWidth));
-    } else sheet.style.transform = `translateY(${s.dy}px)`;
+      const x = s.from.x + dx;
+      card().style.transform = `translateX(${x}px)`;
+      card().style.opacity = String(1 - Math.min(0.7, Math.abs(x) / innerWidth));
+    } else sheet.style.transform = `translateY(${Math.max(0, s.from.y + dy)}px)`;
   }
 
   function lifted(e) {
     if (!s) return;
-    if (!s.axis) { s = null; return; }
+    if (!s.axis || gone()) { cancel(); return; }
     const { axis, dx, dy, trail } = s;
     const first = trail[0], last = trail[trail.length - 1];
     // Pixels per millisecond at the end. A finger that stopped before lifting isn't a flick.
@@ -71,7 +76,7 @@ export function swipePlayer(sheet, { active, closable, next, previous, close }) 
       if ((!far && !flick) || back) { cancel(); return; }
       s = null;
       (dx < 0 ? next : previous)(); // inside the touch, so iOS lets it play or open Google's window
-      if (card()) settle(card()); // still held out: there was no other song, or it needs signing in first
+      settle(card()); // still held out: there was no other song, or it needs signing in first
       return;
     }
     if (!((dy > 130 && speed > -0.2) || (dy > 30 && speed > 0.5))) { cancel(); return; }
@@ -116,8 +121,10 @@ export function reorder(sheet, { start, end, move }) {
   function place() {
     const last = d.rows.length - 1;
     const dy = Math.max(-d.from * d.h, Math.min((last - d.from) * d.h, d.y - d.startY + d.scroller.scrollTop - d.startTop));
-    d.to = d.from + Math.round(dy / d.h);
-    d.li.style.transform = `translateY(${dy}px)`;
+    // A row caught while it slid to its place stays under the finger, and only a drag moves it from there.
+    const at = dy + d.off, still = Math.abs(dy) < 4;
+    d.to = still ? d.from : Math.max(0, Math.min(last, d.from + Math.round(at / d.h)));
+    d.li.style.transform = `translateY(${at}px)`;
     d.rows.forEach((row, i) => {
       if (row === d.li) return;
       const shift = i > d.from && i <= d.to ? -d.h : i < d.from && i >= d.to ? d.h : 0;
@@ -157,8 +164,15 @@ export function reorder(sheet, { start, end, move }) {
     const li = grip.closest('li'), list = li.parentElement, rows = [...list.children], scroller = list.closest('.queue');
     const from = rows.indexOf(li);
     d = { pointer: e.pointerId, li, list, rows, scroller, from, to: from, h: li.offsetHeight, y: e.clientY, startY: e.clientY, startTop: scroller.scrollTop };
+    // Rows may still be sliding from the last change. This one waits for the finger where it is; the
+    // others go on to their places the way they make room for it.
+    const offs = rows.map((row) => hold(row).y);
+    d.off = offs[from];
+    rows.forEach((row, i) => { if (offs[i]) row.style.transform = `translateY(${offs[i]}px)`; });
+    if (offs.some(Boolean)) list.getBoundingClientRect(); // so they start from there
     li.classList.add('dragging');
     list.classList.add('sorting');
+    place();
     start();
     d.frame = requestAnimationFrame(edge);
   });

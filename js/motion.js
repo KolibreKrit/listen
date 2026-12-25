@@ -10,7 +10,7 @@ export const calm = () => quiet || reduced.matches;
 export function still(yes, change) {
   const was = quiet;
   quiet = was || !!yes;
-  try { change(); } finally { quiet = was; }
+  try { change(); menuMoved(); } finally { quiet = was; }
 }
 
 const EASE = 'cubic-bezier(0.32, 0.72, 0, 1)'; // off quickly, then a long settle
@@ -18,7 +18,34 @@ const REST = { transform: 'none', opacity: 1 };
 export function play(el, frames, options = {}) {
   return !el || calm() ? null : el.animate(frames, { duration: 300, easing: EASE, ...options });
 }
-export const appear = (el, x = 0, y = 0, options) => play(el, [{ transform: `translate(${x}px, ${y}px)`, opacity: 0 }, REST], options);
+
+// What takes an element to its place. There's one at a time: a new one starts from where the last has
+// got to, and measures the place itself with the last one out of the way.
+const moves = new WeakMap(); // element → its movement
+const busy = (el) => moves.get(el)?.playState === 'running';
+const offset = (el) => new DOMMatrix(getComputedStyle(el).transform);
+function stop(el) {
+  const last = moves.get(el);
+  if (!last) return;
+  last.onfinish = null;
+  last.cancel();
+  moves.delete(el);
+}
+export function move(el, frames, options) {
+  if (el) stop(el);
+  const next = play(el, frames, options);
+  if (next) moves.set(el, next);
+  return next;
+}
+export const appear = (el, x = 0, y = 0, options) => move(el, [{ transform: `translate(${x}px, ${y}px)`, opacity: 0 }, REST], options);
+// A finger takes hold of something, which stops it. Returns how far from its place that is, for the
+// drag to go on from.
+export function hold(el) {
+  const { m41: x, m42: y } = offset(el);
+  stop(el);
+  moving.delete(el);
+  return { x, y };
+}
 
 // ---------- Icons ----------
 // A button's icon changes with a small pop. The first one is just there.
@@ -51,28 +78,31 @@ function onScreen(list) {
 // Rows that stay slide to their new places, and new ones fade in.
 export function reflow(list, change) {
   const was = calm() ? [] : onScreen(list);
-  const tops = new Map(was.map(([li, top]) => [idOf(li), top]));
+  const before = new Map(was.map(([li, top]) => [idOf(li), { top, opacity: busy(li) ? getComputedStyle(li).opacity : 1 }]));
   change();
   if (!was.length) return;
+  for (const li of list.children) stop(li);
   for (const [li, top] of onScreen(list)) {
-    const from = tops.get(idOf(li));
-    if (from === undefined) play(li, [{ opacity: 0 }, { opacity: 1 }]);
-    else if (Math.abs(from - top) > 1) play(li, [{ transform: `translateY(${from - top}px)` }, { transform: 'none' }]);
+    const from = before.get(idOf(li));
+    if (!from) move(li, [{ opacity: 0 }, { opacity: 1 }]);
+    else if (Math.abs(from.top - top) > 1 || from.opacity < 1) move(li, [{ transform: `translateY(${from.top - top}px)`, opacity: from.opacity }, REST]);
   }
 }
 // Another list altogether: its rows come in one after another.
 export function enter(list, x = 0, y = 12) {
   if (calm()) return;
+  for (const li of list.children) stop(li);
   onScreen(list).forEach(([li], i) => appear(li, x, y, { delay: Math.min(i, 12) * 18, fill: 'backwards' }));
 }
 // Something above these came, went or changed size, or they moved sideways.
 export function slide(els, change) {
   const was = calm() ? [] : els.filter((el) => el.offsetParent).map((el) => [el, el.getBoundingClientRect()]);
   change();
+  for (const [el] of was) stop(el);
   for (const [el, from] of was) {
     if (!el.offsetParent) continue;
     const to = el.getBoundingClientRect(), x = from.left - to.left, y = from.top - to.top;
-    if (Math.abs(x) + Math.abs(y) > 1) play(el, [{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }]);
+    if (Math.abs(x) + Math.abs(y) > 1) move(el, [{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }]);
   }
 }
 
@@ -80,9 +110,8 @@ export function slide(els, change) {
 // Call it before the song in `card` changes, and what it returns afterwards. The old song leaves the
 // way it's going (`dir`: 1 for the next one, -1 for the one before, 0 for any other), from wherever a
 // finger dragged it to, and the new one follows right behind it.
-const turning = new WeakMap(); // card → its movement, which another change of song replaces
 export function turnCard(card, dir) {
-  const at = new DOMMatrix(getComputedStyle(card).transform).m41, opacity = getComputedStyle(card).opacity;
+  const at = offset(card).m41, { opacity } = getComputedStyle(card);
   card.style.transform = card.style.opacity = '';
   if (calm() || !card.offsetParent) return () => {};
   for (const old of card.parentElement.querySelectorAll('.now.old')) old.remove();
@@ -93,34 +122,32 @@ export function turnCard(card, dir) {
   return () => {
     card.after(old);
     const far = (card.offsetWidth + 40) * dir;
-    const [out, follow] = dir ? [
+    const [out] = dir ? [
       play(old, [{ transform: `translateX(${at}px)`, opacity }, { transform: `translateX(${-far}px)`, opacity: 0.3 }], { duration: 420, fill: 'forwards' }),
-      play(card, [{ transform: `translateX(${at + far}px)`, opacity: 0.3 }, REST], { duration: 420 }),
+      move(card, [{ transform: `translateX(${at + far}px)`, opacity: 0.3 }, REST], { duration: 420 }),
     ] : [
       play(old, [{ transform: `translateX(${at}px)`, opacity }, { transform: 'scale(0.96)', opacity: 0 }], { duration: 120, easing: 'ease-in', fill: 'forwards' }),
-      play(card, [{ transform: 'scale(0.96)', opacity: 0 }, REST], { delay: 100, fill: 'backwards' }),
+      move(card, [{ transform: 'scale(0.96)', opacity: 0 }, REST], { delay: 100, fill: 'backwards' }),
     ];
     out.onfinish = () => old.remove();
-    turning.get(card)?.cancel();
-    turning.set(card, follow);
   };
 }
 
 // Things that change place and size, such as the picture when the queue opens: each grows or shrinks
 // from where it was. Text goes by its letters, since its box can wrap differently.
+const look = (el) => { // as it's drawn, so with the scale it has halfway through a movement
+  const { left, top, width } = el.getBoundingClientRect(), style = getComputedStyle(el), scale = offset(el).m11;
+  return { left, top, size: el.matches('.art') ? width : parseFloat(style.fontSize) * scale, radius: (parseFloat(style.borderTopLeftRadius) || 0) * scale };
+};
+const placed = (x, y, scale, radius) => ({ transformOrigin: '0 0', transform: `translate(${x}px, ${y}px) scale(${scale})`, borderRadius: `${radius / scale}px` });
 export function reshape(els, change) {
-  const look = (el) => {
-    const { left, top, width } = el.getBoundingClientRect(), style = getComputedStyle(el);
-    return { left, top, size: el.matches('.art') ? width : parseFloat(style.fontSize), radius: parseFloat(style.borderTopLeftRadius) || 0 };
-  };
   const was = calm() ? [] : els.filter((el) => el.offsetParent).map((el) => [el, look(el)]);
   change();
+  for (const [el] of was) stop(el);
   for (const [el, from] of was) {
-    const to = look(el), scale = from.size / to.size;
-    play(el, [
-      { transformOrigin: '0 0', transform: `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${scale})`, borderRadius: `${from.radius / scale}px` },
-      { transformOrigin: '0 0', transform: 'none', borderRadius: `${to.radius}px` },
-    ], { duration: 400 });
+    if (!el.offsetParent) continue;
+    const to = look(el);
+    move(el, [placed(from.left - to.left, from.top - to.top, from.size / to.size, from.radius), placed(0, 0, 1, to.radius)], { duration: 400 });
   }
 }
 
@@ -128,66 +155,63 @@ export function reshape(els, change) {
 // Shows or hides a sheet. One that closes is out of use at once, and its content goes when it's out of
 // sight. The player comes out of the bar and goes back into it, so it takes a `dock`: { bar, small,
 // large }, the bar and the song's picture in each. A sheet beside the list takes `side` instead.
-const moving = new Map(); // sheet → { open, all: its animations }
+const moving = new Map(); // sheet → whether it's opening or closing
 export function present(sheet, open, { dock, side } = {}) {
-  const now = moving.get(sheet);
-  if (now ? now.open === open : open === !sheet.hidden) return;
+  const turned = moving.has(sheet);
+  if (turned ? moving.get(sheet) === open : open === !sheet.hidden) return;
   // Where it is right now: halfway through the opposite movement, or held by a finger.
-  const { transform, opacity } = getComputedStyle(sheet);
-  const y = sheet.hidden ? null : new DOMMatrix(transform).m42;
-  now?.all.forEach((a) => { a.onfinish = null; a.cancel(); });
+  const { opacity } = getComputedStyle(sheet), { m41: x, m42: y } = offset(sheet), hidden = sheet.hidden;
+  const large = dock?.large, picture = large && !hidden && !(turned && !moves.has(large)) ? look(large) : null;
+  stop(sheet);
+  if (large) stop(large);
   moving.delete(sheet);
   sheet.style.transform = '';
   sheet.hidden = false;
   sheet.inert = !open;
 
   const end = () => {
-    next.all.forEach((a) => a.cancel());
+    stop(sheet);
     moving.delete(sheet);
     if (open) return;
     sheet.hidden = true;
     sheet.inert = false;
     sheet.replaceChildren();
   };
-  const next = { open, all: [] };
   if (calm()) { end(); return; }
 
   const bar = dock?.bar.getBoundingClientRect();
-  const down = dock ? Math.max(bar.height ? bar.top : innerHeight, open ? 0 : y) : 40;
+  const down = dock ? Math.max(bar.height ? bar.top : innerHeight, open || hidden ? 0 : y) : 40;
   const away = side ? 'translateX(40px)' : `translateY(${down}px)`;
   const corners = dock ? { borderRadius: '18px 18px 0 0' } : {}, square = dock ? { borderRadius: '0' } : {};
-  const here = y === null ? { transform: away, opacity: 0, ...corners } : { transform: `translateY(${y}px)`, opacity, ...(y ? corners : square) };
-  const timing = { duration: dock ? (open ? 440 : 360) : open ? 320 : 200, fill: 'both' };
-  const add = (el, frames) => { const a = play(el, frames, timing); next.all.push(a); return a; };
-  moving.set(sheet, next);
+  const here = hidden ? { transform: away, opacity: 0, ...corners } : { transform: `translate(${x}px, ${y}px)`, opacity, ...(y ? corners : square) };
+  const timing = { duration: dock ? (open ? 440 : 360) : open ? 320 : 200, fill: open ? 'none' : 'both' }; // closed, it stays away until it's hidden
+  moving.set(sheet, open);
   // Mostly solid, so two screens don't show through each other. The player and the bar only fade into
   // each other where they meet.
   const solid = open ? [{ opacity: 1, offset: 0.35 }] : dock ? [{ opacity: 1, offset: 0.7 }] : [];
-  const main = add(sheet, open ? [here, ...solid, { ...REST, ...square }] : [here, ...solid, { transform: away, opacity: 0, ...corners }]);
-  main.onfinish = end;
+  move(sheet, [here, ...solid, open ? { ...REST, ...square } : { transform: away, opacity: 0, ...corners }], timing).onfinish = end;
 
   // The picture moves inside the sheet, which moves too: with the same timing, the sum is a straight
   // line between its places in the bar and in the player.
-  if (!bar?.height || !dock.small || !dock.large) return;
-  const sheetTop = sheet.getBoundingClientRect().top, small = dock.small.getBoundingClientRect(), large = dock.large.getBoundingClientRect();
-  if (!large.width) return;
-  const scale = small.width / large.width;
-  const radius = (el) => parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0;
-  const place = (part) => {
-    const s = 1 - (1 - scale) * part;
-    return { transformOrigin: '0 0', transform: `translate(${(small.left - large.left) * part}px, ${(small.top - (large.top - sheetTop) - down) * part}px) scale(${s})`,
-      borderRadius: `${(radius(dock.large) * (1 - part) + radius(dock.small) * part) / s}px` };
-  };
-  const part = now ? Math.min(1, y / down) : open ? 1 : 0; // a sheet dragged by a finger still has its picture in place
-  add(dock.large, [place(part), place(open ? 0 : 1)]);
+  if (!bar?.height || !dock.small || !large) return;
+  const small = look(dock.small), full = look(large), sheetTop = sheet.getBoundingClientRect().top;
+  if (!full.size) return;
+  const aside = offset(large.closest('.now')).m41; // the song may still be sliding in
+  const place = (part) => placed((small.left - (full.left - aside)) * part, (small.top - (full.top - sheetTop) - down) * part,
+    1 - (1 - small.size / full.size) * part, full.radius * (1 - part) + small.radius * part);
+  // From where it's drawn. A player that opens again halfway down is a new one, so there its height tells.
+  const from = picture ? placed(picture.left - full.left, picture.top - full.top, picture.size / full.size, picture.radius) : place(hidden ? 1 : Math.min(1, y / down));
+  move(large, [from, place(open ? 0 : 1)], timing);
 }
 
 // The song menu and the ones like it slide up from the bottom and back, or grow into place where
 // they're `centered`. However one closes, the page is free at once; `leaving` keeps it in sight.
+let menuMoved = () => {}; // handles an opening or closing now, instead of right after the running code
 export function slideMenu(menu, centered) {
   let now = null;
-  new MutationObserver(() => { // before the browser draws the change
+  const changed = () => { // before the browser draws it
     const { open } = menu;
+    menu.inert = !open; // `showMenu` lifts it earlier, for the focus
     menu.classList.toggle('leaving', !open && !calm());
     const { transform, opacity } = getComputedStyle(menu);
     const from = now && { transform, opacity };
@@ -195,5 +219,8 @@ export function slideMenu(menu, centered) {
     const away = centered() ? { transform: 'scale(0.96)', opacity: 0 } : { transform: 'translateY(calc(100% + 2px))', opacity: 1 };
     now = play(menu, open ? [from || away, REST] : [from || REST, away], { duration: centered() ? 180 : open ? 340 : 280, fill: 'both' });
     if (now) now.onfinish = () => { menu.classList.remove('leaving'); now.cancel(); now = null; };
-  }).observe(menu, { attributeFilter: ['open'] });
+  };
+  const watch = new MutationObserver(changed);
+  watch.observe(menu, { attributeFilter: ['open'] });
+  menuMoved = () => { if (watch.takeRecords().length) changed(); };
 }
