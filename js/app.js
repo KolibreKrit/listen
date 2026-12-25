@@ -905,7 +905,7 @@ function renderPlayer(sheet) {
   if (last.artKey !== artKey) { p.art.innerHTML = artItems(t); last.artKey = artKey; }
 
   if (last.queueOpen !== ui.queueOpen) {
-    const open = () => p.body.classList.toggle('show-queue', ui.queueOpen);
+    const open = () => { p.now.parentElement.querySelector('.now.old')?.remove(); p.body.classList.toggle('show-queue', ui.queueOpen); };
     if (last.queueOpen === undefined) open();
     else {
       motion.reshape([p.art, p.title, p.artist, p.status, p.favBtn], open);
@@ -1196,6 +1196,7 @@ els.sheet.addEventListener('scroll', hideTip, { passive: true });
 function showMenu(label, html, close = 'Cancel') {
   els.menu.setAttribute('aria-label', label);
   els.menu.innerHTML = `${html}<button class="menu-cancel" data-action="closeMenu">${close}</button>`;
+  els.menu.inert = false; // it may still be on its way out
   els.menu.showModal();
 }
 function hideToast() {
@@ -1377,7 +1378,7 @@ const actions = {
   },
   openFilters() { openFilters(); },
   filter(el) { choose(el); ui.filter = el.dataset.key; renderView(); saveAddress(); },
-  sort(el) { choose(el); ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView({ plain: true }); motion.enter(els.tracks); saveAddress(); },
+  sort(el) { choose(el); if (ui.sort === el.dataset.key) return; ui.sort = el.dataset.key; store.set('sort', ui.sort); renderView({ plain: true }); motion.enter(els.tracks); saveAddress(); },
   openSearch() { step({ searching: true }); ui.searching = true; renderHead(); els.search.focus(); }, // inside the tap, so the keyboard opens
   closeSearch() { endSearch(); els.searchBtn.focus(); if (history.state?.searching) leave(); else saveAddress(); },
   playAll() { const ids = visible().list.map((t) => t.id); withDrive(byId(ids[0]), () => player.playList(ids, ids[0], { shuffle: false })); },
