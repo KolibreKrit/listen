@@ -4,6 +4,7 @@ import { audioCache as AUDIO } from './store.js';
 const PICTURES = 'listen-pictures-v1';
 const base = new URL('./', location.href).href;
 const key = (kind, id, version) => `${base}__${kind}/${id}?v=${encodeURIComponent(version || '')}`;
+const pathKey = (kind, id) => `${base}__${kind}/${id}`;
 const usable = typeof caches !== 'undefined';
 const opened = new Map();
 
@@ -33,8 +34,11 @@ export const offline = {
   async keepSong(track, blob) {
     const cache = await open(AUDIO);
     const target = key('audio', track.id, track.modified);
-    for (const request of await cache.keys())
-      if (request.url !== target && request.url.includes(`/__audio/${track.id}?`)) await cache.delete(request); // older versions
+    // Indexed lookup by path instead of scanning every key in the audio cache.
+    const existing = await cache.keys(new Request(pathKey('audio', track.id)), { ignoreSearch: true });
+    for (const request of existing) {
+      if (request.url !== target) await cache.delete(request); // older versions
+    }
     await cache.put(target, new Response(blob, { headers: { 'Content-Type': blob.type || 'audio/mpeg' } }));
   },
   // Deletes the songs whose id passes the test, checked again for each one as its turn comes.
@@ -52,7 +56,14 @@ export const offline = {
     return hit ? hit.blob() : null;
   },
   async keepPicture(id, version, blob) {
-    if (usable) await (await open(PICTURES)).put(key('picture', id, version), new Response(blob));
+    if (!usable) return;
+    const cache = await open(PICTURES);
+    const target = key('picture', id, version);
+    const existing = await cache.keys(new Request(pathKey('picture', id)), { ignoreSearch: true });
+    for (const request of existing) {
+      if (request.url !== target) await cache.delete(request); // older versions
+    }
+    await cache.put(target, new Response(blob));
   },
   async persist() {
     return navigator.storage?.persist?.().catch(() => false) ?? false;

@@ -1,15 +1,33 @@
-// The queue and the audio element. Knows nothing about the page; the app gives it a way to get
-// a song's audio (`source`) and hears about changes through `onChange` and `onPlayed`.
+// The queue and the audio elements. Knows nothing about the page; the app gives it a way to get
+// a song's audio (`source`, and optionally `streamSource` for progressive MP3 streaming) and hears
+// about changes through `onChange` and `onPlayed`.
 import { store } from './store.js';
 import { playThreshold } from './library.js';
 import { createQueue } from './queue.js';
 import { SignInNeeded } from './drive.js';
 
-export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
-  const audio = new Audio();
+// Use standard MediaSource (Chromium/Firefox/Android). Avoid ManagedMediaSource on Safari/iOS,
+// where managed buffers can evict appended audio unpredictably and disableRemotePlayback breaks AirPlay.
+const canStreamMp3 = () => typeof MediaSource !== 'undefined'
+  && typeof MediaSource.isTypeSupported === 'function'
+  && MediaSource.isTypeSupported('audio/mpeg');
+const MAX_STREAM_BYTES = 50 * 1024 * 1024;
+const SOURCE_OPEN_TIMEOUT = 5_000;
+
+export function createPlayer({ source, streamSource, onChange, onPlayed, log, artwork }) {
+  let audio = new Audio();
+  let standby = new Audio();
   audio.preload = 'auto';
+  standby.preload = 'auto';
+
   const saved = store.get('player', {});
   const queue = createQueue(saved);
+  const savedTime = store.get('playerTime', null);
+  const initialId = queue.peek(0);
+  const initialResumeAt = savedTime && typeof savedTime === 'object'
+    ? (savedTime.id === initialId && Number.isFinite(savedTime.time) ? savedTime.time : 0)
+    : (typeof savedTime === 'number' && Number.isFinite(savedTime) ? savedTime : (saved.time || 0));
+
   const state = {
     tracks: new Map(),               // id → track
     get shuffle() { return queue.shuffle; },
@@ -17,23 +35,76 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     playing: false,
     loading: false,
     problem: null,                   // { message, signIn? }
-    resumeAt: saved.time || 0,
+    resumeAt: initialResumeAt,
   };
   const urls = new Map();            // id → object URL for nearby songs
   const inflight = new Map();        // id → { promise, controller } for active downloads
+  let activeStream = null;           // { controller, msUrl } for an in-progress MSE stream
+  let activeMsUrl = null;            // MediaSource object URL currently bound to `audio`
   let listened = 0, lastTime = 0, counted = false, attempt = 0, prefetchGen = 0;
+  let playSession = 0;               // logical playback selection counter (preserved across recovery)
+  let recoveredSession = -1;         // at most one automatic blob recovery per playSession
   let awaiting = false;              // the chosen song is still on its way, and `audio` holds the one before it
+  let pendingAt = 0;                 // requested start position while `awaiting`
+  let saveTimer = null;
 
   const current = () => state.tracks.get(queue.peek(0)) || null;
-  const remember = () => store.set('player', { ...queue.save(), repeat: state.repeat, time: audio.currentTime || state.resumeAt || 0 });
-  const changed = (persist = true) => { if (persist) remember(); onChange(); };
+  const rememberQueue = () => store.set('player', { ...queue.save(), repeat: state.repeat });
+  const rememberTime = () => {
+    const id = queue.peek(0) || null;
+    if (!id) { store.set('playerTime', null); return; }
+    // While awaiting a newly chosen song, `audio` still holds the previous song's position.
+    const t = awaiting ? pendingAt : (audio.currentTime || state.resumeAt || 0);
+    store.set('playerTime', { id, time: Number.isFinite(t) ? t : 0 });
+  };
+  const rememberAll = () => { rememberQueue(); rememberTime(); };
+  const changed = (persist = true) => { if (persist) rememberAll(); onChange(); };
 
   const nearbyIds = (offsets = [-1, 0, 1, 2]) => new Set(offsets.map((d) => queue.peek(d)).filter(Boolean));
+
+  function clearStandby() {
+    if (!standby.src) return;
+    standby.pause();
+    standby.removeAttribute('src');
+    standby.load();
+  }
+
+  function primeStandby() {
+    const nextId = queue.peek(1);
+    const nextUrl = nextId && nextId !== queue.peek(0) ? urls.get(nextId) : null;
+    if (!nextUrl) {
+      if (standby.src && !urls.has(nextId)) clearStandby();
+      return;
+    }
+    if (standby.src !== nextUrl) {
+      standby.src = nextUrl;
+      standby.load();
+    }
+  }
+
+  function releaseMsUrl() {
+    if (!activeMsUrl) return;
+    if (audio.src === activeMsUrl) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+    URL.revokeObjectURL(activeMsUrl);
+    activeMsUrl = null;
+  }
+
+  function stopStream() {
+    if (!activeStream) return;
+    const { controller, msUrl } = activeStream;
+    activeStream = null;
+    controller.abort();
+    if (msUrl && msUrl !== activeMsUrl) URL.revokeObjectURL(msUrl);
+  }
 
   function pruneUrls() {
     const keep = nearbyIds([-1, 0, 1, 2]);
     for (const [id, u] of urls) {
-      if (!keep.has(id) && u !== audio.src) { URL.revokeObjectURL(u); urls.delete(id); }
+      if (!keep.has(id) && u !== audio.src) {
+        if (standby.src === u) clearStandby();
+        URL.revokeObjectURL(u);
+        urls.delete(id);
+      }
     }
   }
 
@@ -44,6 +115,18 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
         entry.controller.abort();
       }
     }
+  }
+
+  // Safely sets currentTime even when metadata hasn't loaded yet (avoids iOS Safari InvalidStateError).
+  function seekWhenReady(el, at, mine) {
+    if (!(at > 0)) return;
+    const apply = () => {
+      if (mine !== attempt || el !== audio) return;
+      const target = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(at, el.duration) : at;
+      try { el.currentTime = target; } catch {}
+    };
+    if (el.readyState >= 1) apply();
+    else el.addEventListener('loadedmetadata', apply, { once: true });
   }
 
   // Object URLs for the current song and the next two; deduplicates in-flight downloads and releases older URLs.
@@ -66,7 +149,8 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     return entry.promise;
   }
 
-  // Prefetches the next two songs sequentially (+1 first, then +2) so the next track finishes sooner.
+  // Prefetches the next two songs sequentially (+1 first, then +2) so the next track finishes sooner,
+  // and pre-decodes +1 in the standby <audio> element for near-instant handoff.
   async function prefetch() {
     const gen = ++prefetchGen;
     const seen = new Set([queue.peek(0)]);
@@ -76,9 +160,14 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const track = state.tracks.get(id);
-      if (!track || urls.has(id)) continue;
+      if (!track) continue;
+      if (urls.has(id)) {
+        if (d === 1) primeStandby();
+        continue;
+      }
       try {
         await url(track);
+        if (gen === prefetchGen && d === 1) primeStandby();
       } catch (error) {
         if (error.name === 'AbortError') return;
         if (error instanceof SignInNeeded) return;
@@ -90,11 +179,26 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
   // After the order changes: stop downloads that are no longer close, save, and get the new next song ready.
   function reordered() {
     abortExcept(nearbyIds([0, 1, 2]));
+    primeStandby();
     changed(true);
     if (audio.src && !awaiting) prefetch(); // otherwise start() does it once the song plays
   }
 
+  function recoverEvictedUrl(track, why) {
+    if (!track || recoveredSession === playSession) return false;
+    const stale = urls.get(track.id);
+    if (!stale || audio.src !== stale) return false;
+    recoveredSession = playSession;
+    urls.delete(track.id);
+    if (standby.src === stale) clearStandby();
+    URL.revokeObjectURL(stale);
+    log(`Refreshing audio URL for “${track.title}”`);
+    start(lastTime || state.resumeAt || 0, why || 'recovered', { preserveProgress: true });
+    return true;
+  }
+
   function handlePlayError(track, why, error) {
+    if (error.name === 'NotSupportedError' && recoverEvictedUrl(track, why)) return;
     awaiting = false;
     state.playing = false;
     state.loading = false;
@@ -106,12 +210,190 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     changed(false);
   }
 
-  async function start(at = 0, why = '') {
+  // Progressive MP3 streaming via standard MediaSource so uncached tracks start before the full
+  // file downloads, while still assembling the complete Blob to save offline.
+  // Returns { status: 'ok' | 'aborted' | 'fallback', resumeAt?: number }.
+  async function startStreaming(track, why, mine, preserveProgress) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Register controller BEFORE awaiting network so skipping during headers aborts immediately.
+    const streamEntry = { controller, msUrl: null };
+    activeStream = streamEntry;
+
+    let streamDesc;
+    try {
+      streamDesc = await streamSource(track, signal);
+    } catch (error) {
+      if (activeStream === streamEntry) activeStream = null;
+      if (signal.aborted || mine !== attempt) return { status: 'aborted' };
+      if (error instanceof SignInNeeded) throw error;
+      return { status: 'fallback', resumeAt: 0 };
+    }
+    if (signal.aborted || mine !== attempt) {
+      streamDesc?.response?.body?.cancel?.().catch(() => {});
+      streamDesc?.onAbort?.();
+      if (activeStream === streamEntry) activeStream = null;
+      return { status: 'aborted' };
+    }
+    if (!streamDesc || !streamDesc.response?.body) {
+      streamDesc?.onAbort?.();
+      if (activeStream === streamEntry) activeStream = null;
+      return { status: 'fallback', resumeAt: 0 };
+    }
+
+    const { response, onComplete, onAbort } = streamDesc;
+    let ms, msUrl;
+    try {
+      ms = new MediaSource();
+      msUrl = URL.createObjectURL(ms);
+    } catch {
+      response.body.cancel().catch(() => {});
+      onAbort?.();
+      if (activeStream === streamEntry) activeStream = null;
+      return { status: 'fallback', resumeAt: 0 };
+    }
+    streamEntry.msUrl = msUrl;
+
+    const chunks = [];
+    let totalBytes = 0;
+    let reader = null;
+    let finished = false;
+    let playRequested = false;
+    let playConfirmed = false;
+    let playPromise = null;
+
+    try {
+      const opened = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('MediaSource open timeout')), SOURCE_OPEN_TIMEOUT);
+        const onOpen = () => { cleanup(); resolve(); };
+        const onClose = () => { cleanup(); reject(new Error('MediaSource closed')); };
+        const onSig = () => { cleanup(); reject(new DOMException('Aborted', 'AbortError')); };
+        const cleanup = () => {
+          clearTimeout(timer);
+          ms.removeEventListener('sourceopen', onOpen);
+          ms.removeEventListener('sourceclose', onClose);
+          signal.removeEventListener('abort', onSig);
+        };
+        ms.addEventListener('sourceopen', onOpen, { once: true });
+        ms.addEventListener('sourceclose', onClose, { once: true });
+        signal.addEventListener('abort', onSig, { once: true });
+      });
+
+      awaiting = false;
+      releaseMsUrl();
+      audio.src = msUrl;
+      activeMsUrl = msUrl;
+      if (!preserveProgress) { listened = 0; counted = false; }
+      lastTime = 0;
+      await opened;
+      if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+
+      const sb = ms.addSourceBuffer('audio/mpeg');
+      const waitUpdate = () => new Promise((resolve, reject) => {
+        if (!sb.updating) { resolve(); return; }
+        const done = () => { cleanup(); resolve(); };
+        const err = () => { cleanup(); reject(new Error('SourceBuffer error')); };
+        const abort = () => { cleanup(); reject(new DOMException('Aborted', 'AbortError')); };
+        const cleanup = () => {
+          sb.removeEventListener('updateend', done);
+          sb.removeEventListener('error', err);
+          signal.removeEventListener('abort', abort);
+        };
+        sb.addEventListener('updateend', done, { once: true });
+        sb.addEventListener('error', err, { once: true });
+        signal.addEventListener('abort', abort, { once: true });
+      });
+
+      reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+        if (done) break;
+        if (!value?.byteLength) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_STREAM_BYTES) throw new Error('Track exceeds streaming buffer limit');
+        chunks.push(value);
+        await waitUpdate();
+        if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+        if (ms.readyState !== 'open') throw new Error('MediaSource closed');
+        sb.appendBuffer(value);
+        await waitUpdate();
+        if (!playRequested && mine === attempt && !signal.aborted) {
+          playRequested = true;
+          playPromise = audio.play();
+          playPromise.then(() => {
+            if (mine !== attempt || signal.aborted) return;
+            playConfirmed = true;
+            state.resumeAt = 0;
+            state.loading = false;
+            log(`Streaming “${track.title}”${why ? ` (${why})` : ''}`);
+            session(track);
+            changed(false);
+          }, (error) => {
+            if (mine !== attempt || signal.aborted) return;
+            if (error.name === 'NotAllowedError') handlePlayError(track, why, error);
+          });
+        }
+      }
+      if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+      if (!totalBytes) throw new Error('Empty audio stream');
+
+      await waitUpdate();
+      if (ms.readyState === 'open') ms.endOfStream();
+      if (playPromise) {
+        try {
+          await playPromise;
+        } catch (error) {
+          if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+          if (error.name === 'NotAllowedError') {
+            finished = true;
+            const blob = new Blob(chunks, { type: 'audio/mpeg' });
+            if (!urls.has(track.id)) { urls.set(track.id, URL.createObjectURL(blob)); pruneUrls(); }
+            onComplete?.(blob);
+            return { status: 'ok' };
+          }
+          throw error;
+        }
+      }
+      if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+
+      finished = true;
+      const blob = new Blob(chunks, { type: 'audio/mpeg' });
+      if (!urls.has(track.id)) {
+        urls.set(track.id, URL.createObjectURL(blob));
+        pruneUrls();
+      }
+      onComplete?.(blob);
+      prefetch();
+      return { status: 'ok' };
+    } catch (error) {
+      if (mine !== attempt || signal.aborted) return { status: 'aborted' };
+      // Detach the failed MediaSource cleanly and let the Blob path resume from the last position.
+      const resumeAt = playConfirmed && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      if (activeMsUrl === msUrl) releaseMsUrl();
+      return { status: 'fallback', resumeAt };
+    } finally {
+      if (!finished) {
+        reader?.cancel().catch(() => {});
+        onAbort?.();
+      }
+      if (activeStream === streamEntry) activeStream = null;
+      if (audio.src !== msUrl) {
+        if (activeMsUrl === msUrl) activeMsUrl = null;
+        URL.revokeObjectURL(msUrl);
+      }
+    }
+  }
+
+  async function start(at = 0, why = '', { preserveProgress = false } = {}) {
     const track = current();
     if (!track) return;
     const mine = ++attempt;
+    if (!preserveProgress) playSession++;
     prefetchGen++;
+    stopStream();
     state.problem = null;
+    pendingAt = at;
 
     const cachedSrc = urls.get(track.id);
     if (cachedSrc) {
@@ -119,9 +401,24 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       abortExcept(nearbyIds([0, 1, 2]));
       state.loading = false;
       awaiting = false;
-      if (audio.src !== cachedSrc) audio.src = cachedSrc;
-      if (at) audio.currentTime = at;
-      listened = 0; lastTime = at; counted = false;
+      if (!preserveProgress) { listened = 0; counted = false; }
+      lastTime = at;
+
+      // If standby already pre-decoded this exact URL, swap it in for instant playback.
+      let swapped = false;
+      if (at === 0 && standby.src === cachedSrc && standby.readyState >= 2) {
+        releaseMsUrl();
+        audio.pause();
+        const prev = audio;
+        audio = standby;
+        standby = prev;
+        try { audio.currentTime = 0; } catch {}
+        swapped = true;
+      } else {
+        if (audio.src !== cachedSrc) { releaseMsUrl(); audio.src = cachedSrc; }
+        seekWhenReady(audio, at, mine);
+      }
+
       const playPromise = audio.play();
       changed(true);
       try {
@@ -133,6 +430,28 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
         prefetch();
       } catch (error) {
         if (mine !== attempt) return;
+        // On iOS lock-screen auto-advance, a swapped standby element may lack gesture blessing;
+        // fall back seamlessly to the previously blessed audio element.
+        if (swapped && error.name === 'NotAllowedError') {
+          const prev = audio;
+          audio = standby;
+          standby = prev;
+          if (audio.src !== cachedSrc) { releaseMsUrl(); audio.src = cachedSrc; }
+          seekWhenReady(audio, at, mine);
+          try {
+            await audio.play();
+            if (mine !== attempt) return;
+            state.resumeAt = 0;
+            log(`Playing “${track.title}”${why ? ` (${why})` : ''}`);
+            session(track);
+            prefetch();
+            return;
+          } catch (retryError) {
+            if (mine !== attempt) return;
+            handlePlayError(track, why, retryError);
+            return;
+          }
+        }
         handlePlayError(track, why, error);
       }
       return;
@@ -140,17 +459,61 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
 
     // Cancel competing downloads and begin fetching/reading BEFORE rendering so I/O overlaps with UI work.
     abortExcept(new Set([track.id]));
-    const pending = url(track);
     state.loading = true;
     awaiting = true;
-    changed(true);
+
+    const isMp3 = track.mimeType === 'audio/mpeg' || /\.mp3$/i.test(track.name);
+    let resumePos = at;
+    if (at === 0 && streamSource && isMp3 && canStreamMp3() && !(track.bytes > MAX_STREAM_BYTES)) {
+      changed(true);
+      try {
+        const res = await startStreaming(track, why, mine, preserveProgress);
+        if (res.status === 'ok' || res.status === 'aborted' || mine !== attempt) return;
+        resumePos = res.resumeAt || 0;
+        pendingAt = resumePos;
+        awaiting = true;
+        state.loading = true;
+        changed(false);
+      } catch (error) {
+        if (mine !== attempt) return;
+        handlePlayError(track, why, error);
+        return;
+      }
+    } else {
+      const pending = url(track);
+      changed(true);
+      try {
+        const src = await pending;
+        if (mine !== attempt) return;
+        awaiting = false;
+        if (audio.src !== src) { releaseMsUrl(); audio.src = src; }
+        seekWhenReady(audio, at, mine);
+        if (!preserveProgress) { listened = 0; counted = false; }
+        lastTime = at;
+        await audio.play();
+        if (mine !== attempt) return;
+        state.resumeAt = 0;
+        state.loading = false;
+        log(`Playing “${track.title}”${why ? ` (${why})` : ''}`);
+        session(track);
+        changed(false);
+        prefetch();
+      } catch (error) {
+        if (mine !== attempt) return;
+        handlePlayError(track, why, error);
+      }
+      return;
+    }
+
+    // Fallback Blob path after streaming declined or failed mid-stream.
     try {
-      const src = await pending;
+      const src = await url(track);
       if (mine !== attempt) return;
       awaiting = false;
-      if (audio.src !== src) audio.src = src;
-      if (at) audio.currentTime = at;
-      listened = 0; lastTime = at; counted = false;
+      if (audio.src !== src) { releaseMsUrl(); audio.src = src; }
+      seekWhenReady(audio, resumePos, mine);
+      if (!preserveProgress && resumePos === 0) { listened = 0; counted = false; }
+      lastTime = resumePos;
       await audio.play();
       if (mine !== attempt) return;
       state.resumeAt = 0;
@@ -187,34 +550,41 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
     } catch {}
   }
 
-  audio.addEventListener('play', () => { state.playing = true; changed(false); });
-  audio.addEventListener('pause', () => { state.playing = false; changed(true); });
-  audio.addEventListener('loadedmetadata', position);
-  let saveTimer = null;
-  audio.addEventListener('timeupdate', () => {
-    const t = audio.currentTime, step = t - lastTime;
-    lastTime = t;
-    // While another song loads, the old one may still be playing: don't count it toward the new one.
-    if (!audio.paused && !awaiting && step > 0 && step < 2) listened += step;
-    if (!counted && !awaiting && listened >= playThreshold(audio.duration)) { counted = true; const track = current(); if (track) onPlayed(track); }
-    onChange('time');
-    if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; remember(); }, 5000);
-  });
-  audio.addEventListener('ended', () => {
-    if (awaiting) return; // a song was already chosen and starts when it arrives
-    if (state.repeat === 'one') { start(0, 'repeat'); return; }
-    if (!queue.upNext(1).length && state.repeat === 'off') { state.playing = false; changed(true); return; }
-    api.next('next song');
-  });
-  audio.addEventListener('error', () => {
-    if (!audio.src) return;
-    log(`Audio error ${audio.error?.code || ''} on “${current()?.title}”`);
-  });
-  window.addEventListener('pagehide', remember);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') remember(); });
+  function bindAudioEvents(el) {
+    el.addEventListener('play', () => { if (el !== audio) return; state.playing = true; changed(false); });
+    el.addEventListener('pause', () => { if (el !== audio) return; state.playing = false; rememberTime(); onChange(); });
+    el.addEventListener('loadedmetadata', () => { if (el === audio) position(); });
+    el.addEventListener('timeupdate', () => {
+      if (el !== audio) return;
+      const t = audio.currentTime, step = t - lastTime;
+      lastTime = t;
+      // While another song loads, the old one may still be playing: don't count it toward the new one.
+      if (!audio.paused && !awaiting && step > 0 && step < 2) listened += step;
+      if (!counted && !awaiting && listened >= playThreshold(audio.duration)) { counted = true; const track = current(); if (track) onPlayed(track); }
+      onChange('time');
+      if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; rememberTime(); }, 5000);
+    });
+    el.addEventListener('ended', () => {
+      if (el !== audio || awaiting) return; // a song was already chosen and starts when it arrives
+      if (state.repeat === 'one') { start(0, 'repeat'); return; }
+      if (!queue.upNext(1).length && state.repeat === 'off') { state.playing = false; rememberTime(); onChange(); return; }
+      api.next('next song');
+    });
+    el.addEventListener('error', () => {
+      if (el !== audio || !audio.src) return;
+      const track = current();
+      log(`Audio error ${audio.error?.code || ''} on “${track?.title}”`);
+      if (track && state.playing && !awaiting) recoverEvictedUrl(track, 'recovered');
+    });
+  }
+  bindAudioEvents(audio);
+  bindAudioEvents(standby);
+
+  window.addEventListener('pagehide', rememberTime);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') rememberTime(); });
 
   const api = {
-    audio,
+    get audio() { return audio; },
     state,
     current,
     // Replace the known songs (after a refresh). The queue keeps the songs that still exist, and a
@@ -226,11 +596,15 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       if (was && queue.peek(0) !== was) {
         attempt++;
         prefetchGen++;
+        stopStream();
+        releaseMsUrl();
         abortExcept(new Set());
+        clearStandby();
         audio.pause();
         audio.removeAttribute('src');
         Object.assign(state, { playing: false, loading: false, problem: null, resumeAt: 0 });
         awaiting = false;
+        pendingAt = 0;
       }
       if (!silent) changed(true);
     },
@@ -251,8 +625,14 @@ export function createPlayer({ source, onChange, onPlayed, log, artwork }) {
       const want = play ?? audio.paused;
       if (!want) { audio.pause(); return; }
       if (audio.ended && queue.upNext(1).length) { api.next('resumed'); return; } // a song was queued after the last one finished
-      if (audio.src && !state.problem) { audio.play().catch(() => start(audio.currentTime || state.resumeAt)); return; }
-      start(state.resumeAt || audio.currentTime || 0, 'resumed');
+      if (audio.src && !state.problem) {
+        audio.play().catch((err) => {
+          if (err.name === 'NotSupportedError' && recoverEvictedUrl(current(), 'resumed')) return;
+          start(audio.currentTime || state.resumeAt, 'resumed', { preserveProgress: true });
+        });
+        return;
+      }
+      start(state.resumeAt || audio.currentTime || 0, 'resumed', { preserveProgress: !!audio.src });
     },
     next(why = 'Next') {
       if (!queue.order.length) return;

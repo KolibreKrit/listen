@@ -1,6 +1,32 @@
 // Inline SVG icons (stroke-based, 24×24), so the page needs no icon font or image requests.
+// Repeated row icons use a shared <symbol> sprite + <use> to cut DOM node count on large lists.
 const svg = (body, filled = false) =>
   `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const use = (id, filled = false) =>
+  `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-${id}"/></svg>`;
+
+const SYMBOLS = [
+  ['play', '<path d="M7 4.5v15l12-7.5z"/>'],
+  ['pause', '<rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/>'],
+  ['star', '<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/>'],
+  ['more', '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>'],
+  ['grip', '<path d="M4 9h16M4 15h16"/>'],
+  ['close', '<path d="M6 6l12 12M18 6 6 18"/>'],
+];
+
+export const iconSprite = `<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none"><defs>${
+  SYMBOLS.map(([id, body]) => `<symbol id="i-${id}" viewBox="0 0 24 24">${body}</symbol>`).join('')
+}</defs></svg>`;
+
+export const rowIcon = {
+  play: use('play', true),
+  pause: use('pause', true),
+  starFilled: use('star', true),
+  more: use('more', true),
+  grip: use('grip'),
+  close: use('close'),
+};
+
 export const icon = {
   play: svg('<path d="M7 4.5v15l12-7.5z"/>', true),
   pause: svg('<rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/>', true),
