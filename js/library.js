@@ -111,6 +111,7 @@ export function makeTrack(file, extra) {
     people: singers.map(singerName).filter((p, i, all) => all.findIndex((x) => sameSinger(x, p)) === i),
     bytes: Number(file.size) || 0,
     modified: file.modifiedTime,
+    mimeType: file.mimeType || '',
     song,
     status: extra?.status || null,
     searchText: fold(`${title} ${byline} ${song || ''} ${name}`),

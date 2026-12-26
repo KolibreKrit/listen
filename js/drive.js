@@ -7,10 +7,63 @@ const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER = 'application/vnd.google-apps.folder';
 const SCOPES = 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file';
 const SONG = 'id,name,size,modifiedTime,mimeType,parents';
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const METADATA_TIMEOUT = 30_000;
+const STREAM_IDLE_TIMEOUT = 30_000;
+const KEEPALIVE_BYTE_LIMIT = 60_000;
+const encoder = new TextEncoder();
+const utf8Bytes = (text) => encoder.encode(text).byteLength;
 const quote = (s) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 
 export class SignInNeeded extends Error {
   constructor() { super('Sign in to Google to reach Drive'); this.name = 'SignInNeeded'; }
+}
+
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+  });
+}
+
+// Wraps a Response's ReadableStream with a resettable inactivity timeout so stalled transfers fail
+// cleanly instead of hanging a download worker or player forever.
+function withIdleTimeout(response, controller, idleMs) {
+  if (!response.body || !(idleMs > 0)) return response;
+  const reader = response.body.getReader();
+  let timer = null;
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      reader.cancel().catch(() => {});
+      controller.abort();
+    }, idleMs);
+  };
+  const clear = () => { clearTimeout(timer); timer = null; };
+  reset();
+  const body = new ReadableStream({
+    async pull(streamController) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          clear();
+          streamController.close();
+          return;
+        }
+        reset();
+        streamController.enqueue(value);
+      } catch (error) {
+        clear();
+        streamController.error(error);
+      }
+    },
+    cancel(reason) {
+      clear();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
@@ -64,25 +117,103 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     onAuth('signed-out');
   }
 
-  async function call(url, init = {}) {
-    if (!authed()) throw new SignInNeeded();
-    const response = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token.value}` } })
-      .catch((error) => { throw error.name === 'AbortError' ? error : new Error('Can’t reach Google Drive'); });
-    if (response.status === 401) { token = null; store.set('token', null); onAuth('expired'); throw new SignInNeeded(); }
-    if (!response.ok) {
-      const error = new Error(`Google Drive error ${response.status}`);
-      error.status = response.status;
-      throw error;
+  // Runs a Drive request with bounded exponential-backoff retries on transient errors.
+  // When `consume` is provided, the deadline remains active through response body consumption.
+  async function call(url, init = {}, { retries = 2, timeout = METADATA_TIMEOUT, idleTimeout = 0, consume = null } = {}) {
+    const method = (init.method || 'GET').toUpperCase();
+    const maxAttempts = method === 'GET' ? retries + 1 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (!authed()) throw new SignInNeeded();
+      const controller = (timeout > 0 || idleTimeout > 0) ? new AbortController() : null;
+      let timedOut = false;
+      const onOuterAbort = () => controller?.abort();
+      if (controller && init.signal) {
+        if (init.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        init.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const timer = controller && timeout > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeout) : null;
+      const detachOuter = () => {
+        if (controller && init.signal) init.signal.removeEventListener('abort', onOuterAbort);
+      };
+      let response;
+      try {
+        response = await fetch(url, {
+          ...init,
+          signal: controller ? controller.signal : init.signal,
+          headers: { ...(init.headers || {}), Authorization: `Bearer ${token.value}` },
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        detachOuter();
+        if (error.name === 'AbortError' && !timedOut) throw error;
+        if (attempt + 1 < maxAttempts) {
+          await wait(500 * 2 ** attempt, init.signal);
+          continue;
+        }
+        throw new Error(timedOut ? 'Google Drive took too long to respond' : 'Can’t reach Google Drive');
+      }
+
+      if (response.status === 401) {
+        clearTimeout(timer);
+        detachOuter();
+        response.body?.cancel?.().catch(() => {});
+        token = null; store.set('token', null); onAuth('expired');
+        throw new SignInNeeded();
+      }
+      if (RETRYABLE.has(response.status) && attempt + 1 < maxAttempts) {
+        clearTimeout(timer);
+        detachOuter();
+        response.body?.cancel?.().catch(() => {});
+        const retryAfter = Number(response.headers.get('retry-after'));
+        const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : 500 * 2 ** attempt;
+        await wait(delay, init.signal);
+        continue;
+      }
+      if (!response.ok) {
+        clearTimeout(timer);
+        detachOuter();
+        response.body?.cancel?.().catch(() => {});
+        const error = new Error(`Google Drive error ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+
+      if (consume) {
+        try {
+          const result = await consume(response);
+          clearTimeout(timer);
+          detachOuter();
+          return result;
+        } catch (error) {
+          clearTimeout(timer);
+          detachOuter();
+          response.body?.cancel?.().catch(() => {});
+          if (error.name === 'AbortError' && !timedOut) throw error;
+          if (attempt + 1 < maxAttempts) {
+            await wait(500 * 2 ** attempt, init.signal);
+            continue;
+          }
+          throw new Error(timedOut ? 'Google Drive took too long to respond' : 'Can’t reach Google Drive');
+        }
+      }
+
+      clearTimeout(timer);
+      if (idleTimeout > 0 && controller) {
+        const wrapped = withIdleTimeout(response, controller, idleTimeout);
+        return wrapped;
+      }
+      detachOuter();
+      return response;
     }
-    return response;
   }
+
+  const callJson = (url, init = {}, opts = {}) => call(url, init, { ...opts, consume: (r) => r.json() });
 
   async function list(q, fields) {
     const files = [];
     let page = '';
     do {
-      const r = await call(`${API}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(`nextPageToken,files(${fields})`)}&pageSize=1000${page ? '&pageToken=' + page : ''}`);
-      const body = await r.json();
+      const body = await callJson(`${API}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(`nextPageToken,files(${fields})`)}&pageSize=1000${page ? '&pageToken=' + page : ''}`);
       files.push(...body.files);
       page = body.nextPageToken || '';
     } while (page);
@@ -90,8 +221,7 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   }
 
   async function about() {
-    const r = await call(`${API}/about?fields=user(emailAddress,displayName)`);
-    const { user } = await r.json();
+    const { user } = await callJson(`${API}/about?fields=user(emailAddress,displayName)`);
     store.set('email', user.emailAddress);
     return user;
   }
@@ -100,8 +230,7 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   async function findFolder(text) {
     const link = text.match(/folders\/([\w-]{10,})/) || text.trim().match(/^([\w-]{25,})$/);
     if (link) {
-      const r = await call(`${API}/files/${link[1]}?fields=id,name,mimeType`);
-      const f = await r.json();
+      const f = await callJson(`${API}/files/${link[1]}?fields=id,name,mimeType`);
       if (f.mimeType !== FOLDER) throw new Error('That link is not a folder');
       return { id: f.id, name: f.name };
     }
@@ -145,8 +274,13 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     return together({ folders: [], files }, await tree(shared), { folders, files: [] });
   }
 
+  // Streams a file response with a resettable inactivity timeout so stalled transfers don't hang.
+  async function stream(id, signal) {
+    return call(`${API}/files/${id}?alt=media`, { signal }, { retries: 1, timeout: METADATA_TIMEOUT, idleTimeout: STREAM_IDLE_TIMEOUT });
+  }
+
   async function download(id, signal) {
-    const r = await call(`${API}/files/${id}?alt=media`, { signal });
+    const r = await stream(id, signal);
     return r.blob();
   }
 
@@ -157,9 +291,11 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     const found = await list(`name=${quote(appFolderName)} and mimeType='${FOLDER}' and 'root' in parents and trashed=false`, 'id,name,capabilities(canAddChildren)');
     let folder = found.find((f) => f.capabilities?.canAddChildren);
     if (!folder) {
-      const r = await call(`${API}/files?fields=id,name`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: appFolderName, mimeType: FOLDER, parents: ['root'] }) });
-      folder = await r.json();
+      folder = await callJson(`${API}/files?fields=id,name`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: appFolderName, mimeType: FOLDER, parents: ['root'] }),
+      });
     }
     appFolder = folder.id;
     store.set('appFolder', appFolder);
@@ -177,14 +313,16 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
   }
 
   const children = (folderId) => list(`${quote(folderId)} in parents and trashed=false`, 'id,name,modifiedTime');
-  const readJson = async (id) => (await call(`${API}/files/${id}?alt=media`)).json();
+  const readJson = (id) => callJson(`${API}/files/${id}?alt=media`);
 
   // Writes a file in the app folder. With knownId it replaces that file; Drive's search can
   // miss a file created seconds ago, so callers remember the id instead of searching by name.
-  async function writeFile(name, text, type, knownId) {
+  async function writeFile(name, text, type, knownId, { keepalive = false } = {}) {
+    // Fetch keepalive enforces a 64 KiB limit in UTF-8 bytes, not UTF-16 code units.
     if (knownId) {
+      const ka = keepalive && utf8Bytes(text) <= KEEPALIVE_BYTE_LIMIT;
       try {
-        await call(`${UPLOAD}/files/${knownId}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': type }, body: text });
+        await call(`${UPLOAD}/files/${knownId}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': type }, body: text, keepalive: ka });
         return knownId;
       } catch (error) {
         if (error.status !== 404) throw error;
@@ -193,12 +331,18 @@ export function createDrive({ clientId, appFolderName, onAuth = () => {} }) {
     const parent = await ensureAppFolder();
     const boundary = 'listen' + Math.random().toString(16).slice(2);
     const body = `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({ name, parents: [parent], mimeType: type })}\r\n--${boundary}\r\nContent-Type: ${type}\r\n\r\n${text}\r\n--${boundary}--`;
-    const r = await call(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
-    return (await r.json()).id;
+    const ka = keepalive && utf8Bytes(body) <= KEEPALIVE_BYTE_LIMIT;
+    const created = await callJson(`${UPLOAD}/files?uploadType=multipart&fields=id`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body,
+      keepalive: ka,
+    });
+    return created.id;
   }
 
   return {
-    init, signIn, signOut, authed, about, findFolder, tree, everything, download, appFiles, children, readJson, writeFile,
+    init, signIn, signOut, authed, about, findFolder, tree, everything, stream, download, appFiles, children, readJson, writeFile,
     expiresAt: () => token?.expiresAt || 0,
     ready: () => !!client,
     configured: !!clientId,

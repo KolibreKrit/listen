@@ -15,6 +15,7 @@ export function still(yes, change) {
 
 const EASE = 'cubic-bezier(0.32, 0.72, 0, 1)'; // off quickly, then a long settle
 const REST = { transform: 'none', opacity: 1 };
+const IDENTITY = Object.freeze({ m11: 1, m41: 0, m42: 0 });
 export function play(el, frames, options = {}) {
   return !el || calm() ? null : el.animate(frames, { duration: 300, easing: EASE, ...options });
 }
@@ -22,9 +23,16 @@ export function play(el, frames, options = {}) {
 // What takes an element to its place. There's one at a time: a new one starts from where the last has
 // got to, and measures the place itself with the last one out of the way.
 const moves = new WeakMap(); // element → its movement
+const cleanups = new WeakMap(); // element → cleanup fn (e.g. restore borderRadius after clipPath anim)
+const listMoves = new WeakMap(); // list → Set of children currently animating
 const busy = (el) => moves.get(el)?.playState === 'running';
-const offset = (el) => new DOMMatrix(getComputedStyle(el).transform);
+function offset(el) {
+  const t = getComputedStyle(el).transform;
+  return !t || t === 'none' ? IDENTITY : new DOMMatrix(t);
+}
 function stop(el) {
+  const clean = cleanups.get(el);
+  if (clean) { cleanups.delete(el); clean(); }
   const last = moves.get(el);
   if (!last) return;
   last.onfinish = null;
@@ -36,6 +44,21 @@ export function move(el, frames, options) {
   const next = play(el, frames, options);
   if (next) moves.set(el, next);
   return next;
+}
+function moveInList(list, el, frames, options) {
+  const anim = move(el, frames, options);
+  if (!anim) return null;
+  let set = listMoves.get(list);
+  if (!set) { set = new Set(); listMoves.set(list, set); }
+  set.add(el);
+  anim.onfinish = () => set.delete(el);
+  return anim;
+}
+function stopList(list) {
+  const set = listMoves.get(list);
+  if (!set) return;
+  for (const el of set) stop(el);
+  set.clear();
 }
 export const appear = (el, x = 0, y = 0, options) => move(el, [{ transform: `translate(${x}px, ${y}px)`, opacity: 0 }, REST], options);
 // A finger takes hold of something, which stops it. Returns how far from its place that is, for the
@@ -81,29 +104,34 @@ export function reflow(list, change) {
   const before = new Map(was.map(([li, top]) => [idOf(li), { top, opacity: busy(li) ? getComputedStyle(li).opacity : 1 }]));
   change();
   if (!was.length) return;
-  for (const li of list.children) stop(li);
-  for (const [li, top] of onScreen(list)) {
+  stopList(list);
+  const after = onScreen(list);
+  for (const [li, top] of after) {
     const from = before.get(idOf(li));
-    if (!from) move(li, [{ opacity: 0 }, { opacity: 1 }]);
-    else if (Math.abs(from.top - top) > 1 || from.opacity < 1) move(li, [{ transform: `translateY(${from.top - top}px)`, opacity: from.opacity }, REST]);
+    if (!from) moveInList(list, li, [{ opacity: 0 }, { opacity: 1 }]);
+    else if (Math.abs(from.top - top) > 1 || from.opacity < 1) moveInList(list, li, [{ transform: `translateY(${from.top - top}px)`, opacity: from.opacity }, REST]);
   }
 }
 // Another list altogether: its rows come in one after another.
 export function enter(list, x = 0, y = 12) {
   if (calm()) return;
-  for (const li of list.children) stop(li);
-  onScreen(list).forEach(([li], i) => appear(li, x, y, { delay: Math.min(i, 12) * 18, fill: 'backwards' }));
+  stopList(list);
+  onScreen(list).forEach(([li], i) => moveInList(list, li, [{ transform: `translate(${x}px, ${y}px)`, opacity: 0 }, REST], { delay: Math.min(i, 12) * 18, fill: 'backwards' }));
 }
 // Something above these came, went or changed size, or they moved sideways.
 export function slide(els, change) {
   const was = calm() ? [] : els.filter((el) => el.offsetParent).map((el) => [el, el.getBoundingClientRect()]);
   change();
+  if (!was.length) return;
   for (const [el] of was) stop(el);
+  // Batch all layout reads before writing animations to avoid interleaved read/write thrashing.
+  const measured = [];
   for (const [el, from] of was) {
     if (!el.offsetParent) continue;
     const to = el.getBoundingClientRect(), x = from.left - to.left, y = from.top - to.top;
-    if (Math.abs(x) + Math.abs(y) > 1) move(el, [{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }]);
+    if (Math.abs(x) + Math.abs(y) > 1) measured.push([el, x, y]);
   }
+  for (const [el, x, y] of measured) move(el, [{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }]);
 }
 
 // ---------- The song in the player ----------
@@ -135,19 +163,49 @@ export function turnCard(card, dir) {
 
 // Things that change place and size, such as the picture when the queue opens: each grows or shrinks
 // from where it was. Text goes by its letters, since its box can wrap differently.
-const look = (el) => { // as it's drawn, so with the scale it has halfway through a movement
+function liveRadius(style, scale) {
+  const clipMatch = /round\s+([\d.]+)px/.exec(style.clipPath || '');
+  if (clipMatch) return (parseFloat(clipMatch[1]) || 0) * scale;
+  return (parseFloat(style.borderTopLeftRadius) || 0) * scale;
+}
+const look = (el) => { // as it's drawn, so with the scale and radius it has halfway through a movement
   const { left, top, width } = el.getBoundingClientRect(), style = getComputedStyle(el), scale = offset(el).m11;
-  return { left, top, size: el.matches('.art') ? width : parseFloat(style.fontSize) * scale, radius: (parseFloat(style.borderTopLeftRadius) || 0) * scale };
+  return { left, top, size: el.matches('.art') ? width : parseFloat(style.fontSize) * scale, radius: liveRadius(style, scale) };
 };
-const placed = (x, y, scale, radius) => ({ transformOrigin: '0 0', transform: `translate(${x}px, ${y}px) scale(${scale})`, borderRadius: `${radius / scale}px` });
+// Uses composited clipPath instead of borderRadius when rounding changes, avoiding per-frame paint.
+const placed = (x, y, scale, radius, round) => ({
+  transformOrigin: '0 0',
+  transform: `translate(${x}px, ${y}px) scale(${scale})`,
+  ...(round ? { clipPath: `inset(0 round ${radius / scale}px)` } : {}),
+});
+function moveRounded(el, frames, options, round) {
+  const anim = move(el, frames, options);
+  if (anim && round) {
+    // Neutralize the element's static border-radius while animating clip-path so shrinking artwork
+    // doesn't double-clip against the scaled destination border-radius.
+    el.style.borderRadius = '0px';
+    const restore = () => { el.style.borderRadius = ''; };
+    cleanups.set(el, restore);
+    anim.onfinish = () => {
+      if (cleanups.get(el) === restore) { cleanups.delete(el); restore(); }
+    };
+  }
+  return anim;
+}
 export function reshape(els, change) {
   const was = calm() ? [] : els.filter((el) => el.offsetParent).map((el) => [el, look(el)]);
   change();
+  if (!was.length) return;
   for (const [el] of was) stop(el);
+  // Batch all layout reads before writing animations.
+  const measured = [];
   for (const [el, from] of was) {
     if (!el.offsetParent) continue;
-    const to = look(el);
-    move(el, [placed(from.left - to.left, from.top - to.top, from.size / to.size, from.radius), placed(0, 0, 1, to.radius)], { duration: 400 });
+    measured.push([el, from, look(el)]);
+  }
+  for (const [el, from, to] of measured) {
+    const round = from.radius > 0 || to.radius > 0;
+    moveRounded(el, [placed(from.left - to.left, from.top - to.top, from.size / to.size, from.radius, round), placed(0, 0, 1, to.radius, round)], { duration: 400 }, round);
   }
 }
 
@@ -182,7 +240,8 @@ export function present(sheet, open, { dock, side } = {}) {
   const bar = dock?.bar.getBoundingClientRect();
   const down = dock ? Math.max(bar.height ? bar.top : innerHeight, open || hidden ? 0 : y) : 40;
   const away = side ? 'translateX(40px)' : `translateY(${down}px)`;
-  const corners = dock ? { borderRadius: '18px 18px 0 0' } : {}, square = dock ? { borderRadius: '0' } : {};
+  // Composited clipPath keeps the rounded sheet transition on the GPU instead of repainting borderRadius.
+  const corners = dock ? { clipPath: 'inset(0 round 18px 18px 0 0)' } : {}, square = dock ? { clipPath: 'inset(0 round 0px)' } : {};
   const here = hidden ? { transform: away, opacity: 0, ...corners } : { transform: `translate(${x}px, ${y}px)`, opacity, ...(y ? corners : square) };
   const timing = { duration: dock ? (open ? 440 : 360) : open ? 320 : 200, fill: open ? 'none' : 'both' }; // closed, it stays away until it's hidden
   moving.set(sheet, open);
@@ -197,11 +256,12 @@ export function present(sheet, open, { dock, side } = {}) {
   const small = look(dock.small), full = look(large), sheetTop = sheet.getBoundingClientRect().top;
   if (!full.size) return;
   const aside = offset(large.closest('.now')).m41; // the song may still be sliding in
+  const round = full.radius > 0 || small.radius > 0;
   const place = (part) => placed((small.left - (full.left - aside)) * part, (small.top - (full.top - sheetTop) - down) * part,
-    1 - (1 - small.size / full.size) * part, full.radius * (1 - part) + small.radius * part);
+    1 - (1 - small.size / full.size) * part, full.radius * (1 - part) + small.radius * part, round);
   // From where it's drawn. A player that opens again halfway down is a new one, so there its height tells.
-  const from = picture ? placed(picture.left - full.left, picture.top - full.top, picture.size / full.size, picture.radius) : place(hidden ? 1 : Math.min(1, y / down));
-  move(large, [from, place(open ? 0 : 1)], timing);
+  const from = picture ? placed(picture.left - full.left, picture.top - full.top, picture.size / full.size, picture.radius, round) : place(hidden ? 1 : Math.min(1, y / down));
+  moveRounded(large, [from, place(open ? 0 : 1)], timing, round);
 }
 
 // The song menu and the ones like it slide up from the bottom and back, or grow into place where

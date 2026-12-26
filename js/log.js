@@ -6,7 +6,7 @@ const fmt = new Intl.DateTimeFormat([], { month: 'short', day: 'numeric', hour: 
 const when = (t) => fmt.format(t);
 
 export function createLog() {
-  let lines = store.get('log', []);
+  let lines = store.getLarge('log', []);
   let drive = null, device = '', fileId = store.get('logFile', null), timer = null, flushTimer = null, dirty = false, saving = Promise.resolve();
 
   const text = () => lines.map((l) => `${when(l.t)} · ${l.screen} · ${l.message}`).join('\n') + '\n';
@@ -16,7 +16,7 @@ export function createLog() {
     dirty = false;
     clearTimeout(flushTimer);
     flushTimer = null;
-    store.set('log', lines);
+    store.setLarge('log', lines);
   }
 
   function save() {
